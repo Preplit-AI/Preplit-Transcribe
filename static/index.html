@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Preplit Transcribe | Test Console</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a href="#main-heading" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">PT</span>
+        <div>
+          <p class="brand-title">Preplit Transcribe</p>
+          <p class="brand-subtitle">Fast VAD · Modal Whisper v3 Turbo · OpenRouter DeepSeek</p>
+        </div>
+      </div>
+      <div id="session-controls" class="session-controls" hidden>
+        <span id="session-user" class="session-badge"></span>
+        <button id="logout-btn" type="button" class="btn btn-secondary">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container main-content">
+    <h1 id="main-heading" tabindex="-1" class="page-heading">Audio Transcription &amp; Study Summary Console</h1>
+
+    <div id="global-alert" class="alert-banner" role="alert" hidden></div>
+
+    <section id="login-section" class="card auth-card" aria-labelledby="login-heading" hidden>
+      <h2 id="login-heading">Sign in to Test Console</h2>
+      <p class="muted">Protected to prevent unauthorized Modal GPU and OpenRouter credit usage.</p>
+
+      <form id="login-form" method="POST" action="/api/auth/login" aria-labelledby="login-heading" novalidate>
+        <div class="field">
+          <label for="username">Username <span aria-hidden="true">*</span></label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            autocomplete="username"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="next"
+            required
+            aria-invalid="false"
+            data-error="username-error"
+          >
+          <div id="username-error" class="error-msg">
+            <span role="img" aria-label="Error">!</span> Enter your username.
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="password">Password <span aria-hidden="true">*</span></label>
+          <div class="password-row">
+            <input
+              type="password"
+              id="password"
+              name="password"
+              autocomplete="current-password"
+              enterkeyhint="done"
+              required
+              aria-invalid="false"
+              data-error="password-error"
+            >
+            <button
+              id="toggle-password"
+              type="button"
+              class="btn btn-secondary toggle-pw-btn"
+              aria-pressed="false"
+              aria-label="Show password"
+              aria-describedby="toggle-password-warning"
+            >Show</button>
+          </div>
+          <span id="toggle-password-warning" class="visually-hidden">
+            Warning: this will display your password on the screen.
+          </span>
+          <div id="password-error" class="error-msg">
+            <span role="img" aria-label="Error">!</span> Enter your password.
+          </div>
+        </div>
+
+        <div id="login-error" class="form-error" role="alert" hidden></div>
+
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">Sign in</button>
+      </form>
+    </section>
+
+    <section id="dashboard-section" class="dashboard" aria-labelledby="capture-heading" hidden>
+      <div class="card">
+        <h2 id="capture-heading">1. Capture or Upload Lecture Audio</h2>
+
+        <form id="transcribe-form" method="POST" action="/api/transcribe" enctype="multipart/form-data" autocomplete="off" aria-labelledby="capture-heading" novalidate>
+          <fieldset class="mode-fieldset">
+            <legend>Audio source</legend>
+            <div class="radio-group">
+              <div class="radio-option">
+                <input type="radio" id="mode-record" name="input_mode" value="record" checked>
+                <label for="mode-record">Record microphone</label>
+              </div>
+              <div class="radio-option">
+                <input type="radio" id="mode-upload" name="input_mode" value="upload">
+                <label for="mode-upload">Upload audio file</label>
+              </div>
+            </div>
+          </fieldset>
+
+          <div id="record-panel" class="source-panel">
+            <div class="recorder-bar">
+              <button id="record-toggle-btn" type="button" class="btn btn-accent" aria-pressed="false">
+                Start recording
+              </button>
+              <button id="record-clear-btn" type="button" class="btn btn-secondary" hidden>
+                Clear recording
+              </button>
+              <div class="recorder-meta">
+                <span id="record-indicator" class="rec-dot" aria-hidden="true" hidden></span>
+                <span id="record-status" class="muted">Ready to record</span>
+                <span id="record-timer" class="timer-mono">00:00</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="upload-panel" class="source-panel" hidden>
+            <div class="field">
+              <label for="audio-file">Audio file (MP3, WAV, M4A, WebM, OGG, FLAC)</label>
+              <span id="audio-file-hint" class="hint">Silence is trimmed locally and compressed before R2 &amp; Modal GPU upload.</span>
+              <input
+                type="file"
+                id="audio-file"
+                name="file"
+                accept=".mp3,.wav,.m4a,.webm,.ogg,.flac,.aac,.mp4,audio/*"
+                aria-describedby="audio-file-hint"
+              >
+            </div>
+          </div>
+
+          <div id="audio-preview-box" class="preview-box" hidden>
+            <p id="audio-preview-name" class="preview-label"></p>
+            <audio id="audio-preview" controls></audio>
+          </div>
+
+          <div class="options-grid">
+            <div class="field">
+              <label for="summary-language">Output language (Summary &amp; Study Notes)</label>
+              <span id="summary-language-hint" class="hint">Spoken audio is auto-detected; summary and optional transcript translation output in this language.</span>
+              <select
+                id="summary-language"
+                name="summary_language"
+                aria-describedby="summary-language-hint"
+              >
+                <option value="English" selected>English</option>
+                <option value="Korean">Korean (한국어 — Original / No translation)</option>
+                <option value="Vietnamese">Vietnamese (Tiếng Việt)</option>
+                <option value="Chinese (Simplified)">Chinese (简体中文)</option>
+                <option value="Uzbek">Uzbek (Oʻzbekcha)</option>
+                <option value="Nepali">Nepali (नेपाली)</option>
+                <option value="Mongolian">Mongolian (Монгол хэл)</option>
+                <option value="Japanese">Japanese (日本語)</option>
+                <option value="Burmese">Burmese (မြန်မာဘာသာ)</option>
+                <option value="Indonesian">Indonesian (Bahasa Indonesia)</option>
+                <option value="Russian">Russian (Русский)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="course-keywords">Course keywords (optional)</label>
+              <span id="course-keywords-hint" class="hint">Domain terms passed to Whisper initial_prompt (e.g., B-tree, pointer, 정규화).</span>
+              <input
+                type="text"
+                id="course-keywords"
+                name="course_keywords"
+                maxlength="300"
+                autocomplete="off"
+                aria-describedby="course-keywords-hint"
+              >
+            </div>
+
+            <div class="checkbox-field">
+              <input type="checkbox" id="translate-transcript" name="translate_transcript" value="true">
+              <label for="translate-transcript">Also translate full transcript into selected language</label>
+            </div>
+
+            <div class="checkbox-field">
+              <input type="checkbox" id="skip-summary" name="skip_summary" value="true">
+              <label for="skip-summary">Skip OpenRouter summary (transcript only)</label>
+            </div>
+          </div>
+
+          <div id="transcribe-error" class="form-error" role="alert" hidden></div>
+
+          <div class="submit-row">
+            <button id="transcribe-submit" type="submit" class="btn btn-primary">
+              Process &amp; Transcribe
+            </button>
+            <span id="completion-badge" class="completion-badge" hidden></span>
+          </div>
+
+          <div id="progress-box" class="progress-panel" hidden>
+            <div class="progress-top-row">
+              <span id="progress-stage" class="progress-stage">Preparing audio...</span>
+              <span id="elapsed-timer" class="timer-mono">00:00.0</span>
+            </div>
+            <progress id="transcribe-progress" class="progress-bar" max="100" value="0" aria-labelledby="progress-stage"></progress>
+            <div class="progress-bottom-row">
+              <span id="progress-eta" class="muted">Estimating remaining time...</span>
+              <span id="progress-pct" class="timer-mono">0%</span>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <section id="results-section" class="results-stack" aria-labelledby="results-heading" hidden>
+        <h2 id="results-heading">2. Results</h2>
+
+        <div id="results-warnings" class="alert-banner alert-warn" role="status" hidden></div>
+
+        <div class="stats-grid" aria-label="Audio processing metrics">
+          <div class="stat-card">
+            <span class="stat-label">Original duration</span>
+            <strong id="stat-original" class="stat-value">0s</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Speech kept</span>
+            <strong id="stat-trimmed" class="stat-value">0s</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Silence cut</span>
+            <strong id="stat-silence" class="stat-value">0s</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Language</span>
+            <strong id="stat-language" class="stat-value">-</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Modal GPU &amp; cost</span>
+            <strong id="stat-modal" class="stat-value">-</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Temp audio status</span>
+            <strong id="stat-deleted" class="stat-value">-</strong>
+          </div>
+        </div>
+
+        <article id="summary-card" class="card" aria-labelledby="summary-heading">
+          <div class="card-header-row">
+            <h3 id="summary-heading">Structured Study Summary</h3>
+            <button
+              id="toggle-raw-json-btn"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-expanded="false"
+              aria-controls="raw-json-panel"
+            >View raw JSON</button>
+          </div>
+
+          <div id="summary-empty" class="muted" hidden>No summary generated for this run.</div>
+
+          <div id="summary-content" hidden>
+            <h4 id="sum-title" class="sum-title"></h4>
+            <p id="sum-tldr" class="sum-tldr"></p>
+
+            <div class="sum-block">
+              <h5>Key Points</h5>
+              <ul id="sum-keypoints"></ul>
+            </div>
+
+            <div id="sum-terms-wrap" class="sum-block" hidden>
+              <h5>Key Terminology</h5>
+              <div class="table-scroll">
+                <table class="terms-table">
+                  <caption>Domain vocabulary extracted from the lecture</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Term</th>
+                      <th scope="col">Original Script</th>
+                      <th scope="col">Meaning</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sum-terms-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="sum-questions-wrap" class="sum-block" hidden>
+              <h5>Study Questions</h5>
+              <ol id="sum-questions"></ol>
+            </div>
+
+            <div id="sum-actions-wrap" class="sum-block" hidden>
+              <h5>Action Items &amp; Deadlines</h5>
+              <ul id="sum-actions"></ul>
+            </div>
+          </div>
+
+          <div id="raw-json-panel" class="raw-json-panel" hidden>
+            <pre><code id="raw-json-code"></code></pre>
+          </div>
+        </article>
+
+        <article id="translated-card" class="card" aria-labelledby="translated-heading" hidden>
+          <div class="card-header-row">
+            <h3 id="translated-heading">Translated Transcript</h3>
+            <button id="copy-translated-btn" type="button" class="btn btn-secondary btn-sm">
+              Copy translation
+            </button>
+          </div>
+          <p id="translated-text-body" class="translated-body"></p>
+        </article>
+
+        <article class="card" aria-labelledby="transcript-heading">
+          <div class="card-header-row">
+            <h3 id="transcript-heading">Timestamped Transcript</h3>
+            <button id="copy-transcript-btn" type="button" class="btn btn-secondary btn-sm">
+              Copy full text
+            </button>
+          </div>
+          <p id="transcript-empty" class="muted" hidden>No speech segments returned.</p>
+          <ol id="transcript-segments" class="segments-list"></ol>
+        </article>
+      </section>
+
+      <section id="history-section" class="card" aria-labelledby="history-heading">
+        <div class="card-header-row">
+          <h2 id="history-heading" class="history-heading">Recent Test Runs (1hr Temporary Cache)</h2>
+          <button id="clear-history-btn" type="button" class="btn btn-secondary btn-sm">Clear history</button>
+        </div>
+        <p id="history-empty" class="muted">No temporary test runs cached in the last hour.</p>
+        <ul id="history-list" class="history-list"></ul>
+      </section>
+    </section>
+  </main>
+
+  <div id="live-announcer" class="visually-hidden" aria-live="polite"></div>
+</body>
+</html>

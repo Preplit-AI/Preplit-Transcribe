@@ -1,0 +1,222 @@
+================================================================================
+PREPLIT TRANSCRIBE — BACKEND INTEGRATION SPECIFICATION (AI / MACHINE-READABLE)
+================================================================================
+Service Base URL : https://transcribe.DOMAIN.com
+Auth Mechanism   : Header "X-API-Key: <INTERNAL_API_KEY>"
+                   (or "Authorization: Bearer <INTERNAL_API_KEY>")
+                   Never send browser session cookies or CSRF headers from backend.
+Production Mode  : When ENABLE_TEST_UI=false, UI/auth/history routes return 404;
+                   all API routes below remain active.
+
+--------------------------------------------------------------------------------
+1. ENDPOINTS SUMMARY
+--------------------------------------------------------------------------------
+GET  /health
+  - Auth: None
+  - 200 OK: {"status": "ok", "vad_loaded": true, "r2_configured": true}
+
+GET  /api/languages
+  - Auth: None
+  - 200 OK: {"default": "English", "languages": [{"code": str, "value": str, "label": str}, ...]}
+  - Supported `summary_language` values (exact strings):
+    "English", "Korean", "Vietnamese", "Chinese (Simplified)", "Uzbek",
+    "Nepali", "Mongolian", "Japanese", "Burmese", "Indonesian", "Russian"
+
+POST /api/transcribe/jobs   [RECOMMENDED FOR PRODUCTION]
+  - Auth: X-API-Key OR Authorization: Bearer
+  - Content-Type: multipart/form-data
+  - Form Fields:
+      file                 (required, file)  Audio/media file (.mp3, .wav, .m4a, .webm, .ogg, .flac, .aac, .mp4)
+                                             Default limits: MAX_UPLOAD_MB=200, MAX_AUDIO_DURATION_SECONDS=10800 (3h)
+      summary_language     (optional, str)   Default: "English". Regex: ^[A-Za-z][A-Za-z0-9 ()\-/]{1,40}$
+      output_language      (optional, str)   Alias for summary_language (takes precedence if non-empty)
+      translate_transcript (optional, bool)  Default: false. Also translate full transcript into summary_language.
+      skip_summary         (optional, bool)  Default: false. Skip OpenRouter DeepSeek summary (transcript only).
+      course_keywords      (optional, str)   Max 300 chars. Domain terms for Whisper prompt & DeepSeek terminology.
+      language_mode        (optional, str)   Default: "auto", or ISO tag matching ^[a-z]{2}(-[A-Za-z]{2})?$ (e.g. "ko", "en")
+  - 202 Accepted:
+      {"job_id": "<urlsafe_token>", "status": "queued", "stage": "Queued for audio processing..."}
+  - Immediate Error Responses (before queueing):
+      400  Empty, unreadable, corrupt, or >3h audio file
+      401  Missing or invalid INTERNAL_API_KEY
+      413  Upload exceeds MAX_UPLOAD_MB (200 MB)
+      422  Invalid summary_language, language_mode, or course_keywords (>300 chars)
+      429  Job queue full (max_active_jobs=32); retry after short backoff
+
+GET  /api/transcribe/jobs/{job_id}?consume=true
+  - Auth: Same X-API-Key OR Authorization: Bearer (owner-isolated from Test UI sessions)
+  - Query Params:
+      consume (optional, bool, default=false)
+        If true, deletes the job from in-memory store once status is "completed" or "failed".
+        Recommended in production so results are not retained in memory.
+  - Poll Interval: 1500-2000 ms
+  - 200 OK (JobStatusResponse):
+      {
+        "job_id": str,
+        "status": "queued" | "processing" | "completed" | "failed",
+        "stage": str,
+        "created_at": float,          // Unix epoch seconds
+        "updated_at": float,          // Unix epoch seconds
+        "audio_stats": AudioStats | null,
+        "result": TranscribeResponse | null,
+        "error": str | null
+      }
+  - CRITICAL POLLING RULE:
+      When VAD, R2, or Modal fails in the background, GET /api/transcribe/jobs/{job_id}
+      returns HTTP 200 with status="failed" and error="<reason>".
+      Always check `job.status === "failed"` — do NOT assume HTTP 200 means success.
+  - 404 Not Found: Unknown job_id, already consumed, expired (1hr TTL), or wrong owner.
+
+POST /api/transcribe   [SYNCHRONOUS - SHORT CLIPS ONLY]
+  - Auth & Form Fields: Identical to POST /api/transcribe/jobs.
+  - 200 OK: Returns TranscribeResponse directly.
+  - Errors: 400, 401, 413, 422, 500 (audio tool error), 502 (R2/Modal failure), 503 (R2/Modal unconfigured or 401/403).
+  - Warning: Long lectures (~50s-120s+) may hit HTTP client/proxy read timeouts; prefer /api/transcribe/jobs.
+
+--------------------------------------------------------------------------------
+2. RESPONSE SCHEMAS (JSON)
+--------------------------------------------------------------------------------
+AudioStats:
+  {
+    "original_duration_seconds": float,   // >= 0
+    "trimmed_duration_seconds": float,    // >= 0 (after silence removal)
+    "silence_removed_seconds": float,     // >= 0
+    "silence_removed_percent": float,     // 0.0 - 100.0
+    "speech_segments_count": int          // >= 0
+  }
+
+TranscriptSegment:
+  {
+    "start": float,                       // Seconds in ORIGINAL recording (already remapped)
+    "end": float,                         // Seconds in ORIGINAL recording (already remapped)
+    "text": str
+  }
+
+LectureSummary:
+  {
+    "title": str,
+    "tldr": str,
+    "key_points": [str, ...],
+    "terminology": [
+      {
+        "term": str,                      // In requested summary_language
+        "original_script": str | null,    // Original Korean/English exam term if applicable
+        "meaning": str                    // In requested summary_language
+      }
+    ],
+    "study_questions": [str, ...],
+    "action_items": [str, ...]            // [] if none mentioned
+  }
+
+TranscribeResponse:
+  {
+    "detected_language": str | null,          // e.g. "ko", "en"
+    "language_probability": float | null,     // 0.0 - 1.0
+    "summary_language": str,
+    "no_speech_detected": bool,               // If true: full_text="", segments=[], summary=null, provider="vad:no-speech"
+    "full_text": str,
+    "translated_text": str | null,            // Populated when translate_transcript=true; formatted with \n\n paragraph breaks
+    "segments": [TranscriptSegment, ...],
+    "summary": LectureSummary | null,         // Null if skip_summary=true, no speech, or OpenRouter failed
+    "audio_stats": AudioStats,
+    "audio_deleted": bool,                    // Local /tmp + R2 deleted
+    "r2_deleted": bool,                       // Cloudflare R2 ephemeral object deleted
+    "provider": str,                          // e.g. "modal:lecture-transcriber" or "vad:no-speech"
+    "modal_gpu": str | null,                  // e.g. "NVIDIA A10", "NVIDIA L4"
+    "modal_processing_seconds": float | null,
+    "estimated_modal_cost_usd": float | null,
+    "warnings": [str, ...]
+  }
+
+--------------------------------------------------------------------------------
+3. IMPORTANT OPERATIONAL & EDGE-CASE BEHAVIORS
+--------------------------------------------------------------------------------
+1. Partial Failure on OpenRouter:
+   If Modal transcription succeeds and OpenRouter fails (or returns invalid JSON),
+   the job STILL finishes with status="completed" so the transcript is preserved.
+   `result.summary` will be null and `result.warnings` will contain the error string.
+   Backend code MUST check `if (result.summary)` before reading summary fields.
+
+2. No Speech Detected:
+   If local VAD finds zero speech, Modal and OpenRouter are skipped ($0 GPU/LLM cost).
+   status="completed", result.no_speech_detected=true, result.full_text="",
+   result.segments=[], result.summary=null, result.provider="vad:no-speech".
+
+3. Zero Data Retention & Ephemeral Audio:
+   - Uploaded audio is decoded, silence-trimmed, and deleted from local /tmp and
+     Cloudflare R2 immediately after Modal returns (and before OpenRouter runs).
+   - OpenRouter calls enforce provider.zdr=true and provider.data_collection="deny".
+   - API-key requests are never stored in Test UI history.
+
+4. No Automatic Retries:
+   Modal, OpenRouter, and R2 default to 0 automatic retries. If a job fails,
+   handle retry/error UX in the calling backend.
+
+5. Timestamp Accuracy:
+   Silence is stripped locally before Whisper runs, and all returned segment
+   `start` / `end` values are automatically mapped back to the original audio timeline.
+
+6. Time & Cost Estimates (per 1 hour of audio):
+   - Total cost: ~$0.01-$0.03 USD per 1 hour of audio (typically ~$0.02/hr;
+     usually around 2 cents, rarely hits 3 cents, and occasionally dips to
+     1 cent when more silence is trimmed). Includes Modal GPU (~$0.01-$0.02)
+     + OpenRouter DeepSeek (~$0.004-$0.006); ephemeral R2 fits free tier.
+   - Server processing time per 1 hour of audio:
+     * Transcript + Summary (default): ~40-55s (~45s typical: ~7s local
+       decode/VAD/ADPCM with overlapped Modal warmup, ~1.5s R2, ~25-30s Modal
+       GPU, ~5-10s OpenRouter DeepSeek).
+     * Transcript only (skip_summary=true): ~35-40s.
+     * Transcript + Summary + Full Translation (translate_transcript=true):
+       ~1m 25s-1m 45s.
+     * No speech detected: <5s ($0 GPU/LLM cost).
+   - Tip: Sending compressed client audio (e.g. 32-48 kbps Opus/M4A) minimizes
+     upload transfer time before POST /api/transcribe/jobs returns 202.
+
+--------------------------------------------------------------------------------
+4. NODE.JS / TYPESCRIPT REFERENCE CLIENT
+--------------------------------------------------------------------------------
+import fs from "node:fs";
+
+const BASE_URL = "https://transcribe.DOMAIN.com";
+const HEADERS = { "X-API-Key": process.env.TRANSCRIBE_INTERNAL_API_KEY! };
+
+export async function transcribeLecture(filePath: string, opts: {
+  summaryLanguage?: string;
+  translateTranscript?: boolean;
+  skipSummary?: boolean;
+  courseKeywords?: string;
+  languageMode?: string;
+}) {
+  const form = new FormData();
+  const bytes = await fs.promises.readFile(filePath);
+  form.append("file", new Blob([bytes]), filePath.split("/").pop() || "lecture.m4a");
+  if (opts.summaryLanguage) form.append("summary_language", opts.summaryLanguage);
+  if (opts.translateTranscript) form.append("translate_transcript", "true");
+  if (opts.skipSummary) form.append("skip_summary", "true");
+  if (opts.courseKeywords) form.append("course_keywords", opts.courseKeywords);
+  if (opts.languageMode) form.append("language_mode", opts.languageMode);
+
+  const startResp = await fetch(`${BASE_URL}/api/transcribe/jobs`, {
+    method: "POST",
+    headers: HEADERS,
+    body: form,
+  });
+  if (!startResp.ok) {
+    throw new Error(`Transcribe queue failed (${startResp.status}): ${await startResp.text()}`);
+  }
+  const { job_id } = await startResp.json();
+
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const poll = await fetch(`${BASE_URL}/api/transcribe/jobs/${job_id}?consume=true`, {
+      headers: HEADERS,
+    });
+    if (!poll.ok) {
+      throw new Error(`Transcribe poll failed (${poll.status}): ${await poll.text()}`);
+    }
+    const job = await poll.json();
+    if (job.status === "completed") return job.result;
+    if (job.status === "failed") throw new Error(job.error || "Transcription failed");
+  }
+}
+================================================================================
