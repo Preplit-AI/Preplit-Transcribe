@@ -28,6 +28,8 @@ FADE_SAMPLES = int(0.010 * SAMPLE_RATE)  # 10ms edge fade so cuts don't click
 MERGE_GAP_SAMPLES = int(0.30 * SAMPLE_RATE)  # merge speech islands <= 300ms apart
 UPLOAD_CHUNK_BYTES = 65536
 SAFE_EXT_PATTERN = re.compile(r"\.[a-z0-9]{1,6}")
+PRE_VAD_AUDIO_FILTER = "highpass=f=80"
+POST_VAD_AUDIO_FILTER = "dynaudnorm=f=150:g=15:m=6:p=0.9"
 
 
 class UploadTooLargeError(Exception):
@@ -321,6 +323,8 @@ def normalize_to_wav16k(raw_path: Path, wav_path: Path, max_duration_seconds: in
                     str(SAMPLE_RATE),
                     "-t",
                     str(max_duration_seconds + 1),
+                    "-af",
+                    PRE_VAD_AUDIO_FILTER,
                     "-c:a",
                     "pcm_s16le",
                     str(wav_path),
@@ -604,6 +608,8 @@ def _stream_trimmed_to_adpcm(
     intervals: list[tuple[int, int]],
     total_samples: int,
     ffmpeg_bin: str,
+    *,
+    audio_filter: str | None = POST_VAD_AUDIO_FILTER,
 ) -> tuple[TimestampMap, int] | None:
     # pipe straight to ffmpeg IMA ADPCM so we skip writing an intermediate WAV
     mappings: list[IntervalMapping] = []
@@ -612,31 +618,29 @@ def _stream_trimmed_to_adpcm(
     err_path = work_dir / "ffmpeg_adpcm.err"
     proc: subprocess.Popen[bytes] | None = None
 
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-ac",
+        "1",
+        "-i",
+        "pipe:0",
+    ]
+    if audio_filter:
+        cmd.extend(["-af", audio_filter])
+    cmd.extend(["-c:a", "adpcm_ima_wav", "-ac", "1", "-ar", str(SAMPLE_RATE), str(adpcm_path)])
+
     try:
         with err_path.open("wb") as err_file:
             proc = subprocess.Popen(
-                [
-                    ffmpeg_bin,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-f",
-                    "s16le",
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    "-ac",
-                    "1",
-                    "-i",
-                    "pipe:0",
-                    "-c:a",
-                    "adpcm_ima_wav",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    str(adpcm_path),
-                ],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=err_file,
@@ -796,31 +800,34 @@ def _build_trimmed_wav(
     return TimestampMap(mappings), trim_cursor
 
 
-def _encode_trimmed_audio(trimmed_wav: Path, work_dir: Path) -> Path:
+def _encode_trimmed_audio(
+    trimmed_wav: Path,
+    work_dir: Path,
+    *,
+    audio_filter: str | None = POST_VAD_AUDIO_FILTER,
+) -> Path:
     ffmpeg_bin = _find_ffmpeg()
     if ffmpeg_bin is None:
         return trimmed_wav
 
     adpcm_path = work_dir / "trimmed_adpcm.wav"
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(trimmed_wav),
+    ]
+    if audio_filter:
+        cmd.extend(["-af", audio_filter])
+    cmd.extend(["-c:a", "adpcm_ima_wav", "-ac", "1", "-ar", str(SAMPLE_RATE), str(adpcm_path)])
+
     try:
         proc = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(trimmed_wav),
-                "-c:a",
-                "adpcm_ima_wav",
-                "-ac",
-                "1",
-                "-ar",
-                str(SAMPLE_RATE),
-                str(adpcm_path),
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=300,
@@ -852,8 +859,15 @@ def process_audio_for_transcription(
     on_decoded: Callable[[float], None] | None = None,
 ) -> ProcessedAudio:
     t0 = time.perf_counter()
+    was_direct_pcm = _read_pcm16_16k_mono_wav_frames(raw_path) is not None
     norm_wav = work_dir / "norm_16k.wav"
     total_samples = normalize_to_wav16k(raw_path, norm_wav, max_duration_seconds)
+    # direct 16k WAVs skip ffmpeg decode, so apply highpass post-VAD alongside dynaudnorm
+    post_vad_filter = (
+        f"{PRE_VAD_AUDIO_FILTER},{POST_VAD_AUDIO_FILTER}"
+        if was_direct_pcm
+        else POST_VAD_AUDIO_FILTER
+    )
     t_decoded = time.perf_counter()
     decode_sec = round(t_decoded - t0, 3)
 
@@ -917,6 +931,7 @@ def process_audio_for_transcription(
                 intervals,
                 total_samples,
                 ffmpeg_bin,
+                audio_filter=post_vad_filter,
             )
 
         if streamed_result is not None:
@@ -928,7 +943,11 @@ def process_audio_for_transcription(
             ts_map, trimmed_samples = _build_trimmed_wav(
                 norm_wav, trimmed_wav, intervals, total_samples
             )
-            trimmed_path = _encode_trimmed_audio(trimmed_wav, work_dir)
+            trimmed_path = _encode_trimmed_audio(
+                trimmed_wav,
+                work_dir,
+                audio_filter=post_vad_filter,
+            )
             encode_sec = round(time.perf_counter() - t_vad_done, 3)
     finally:
         norm_wav.unlink(missing_ok=True)

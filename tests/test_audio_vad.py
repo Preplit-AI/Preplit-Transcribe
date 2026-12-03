@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import importlib
+import sys
+import types
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from app.audio import (
+    POST_VAD_AUDIO_FILTER,
+    PRE_VAD_AUDIO_FILTER,
     SAMPLE_RATE,
     SPACER_SAMPLES,
     FastEnergyVAD,
@@ -339,3 +345,174 @@ def test_fast_energy_vad_detects_sparse_speech_in_long_silence(tmp_path: Path) -
     assert res.stats.trimmed_duration_seconds < 3.0
     mapped = res.timestamp_map.map_segments([{"start": 0.2, "end": 1.0, "text": "brief phrase"}])
     assert 99.5 <= mapped[0].start <= 100.5
+
+
+def test_ffmpeg_audio_filters_pre_and_post_vad(tmp_path: Path, monkeypatch) -> None:
+    log_path = tmp_path / "ffmpeg_calls.log"
+    fake_ffmpeg = tmp_path / "fake_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "#!/usr/bin/env python3\n"
+        "import math, os, struct, sys, wave\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['FFMPEG_LOG_FILE'], 'a', encoding='utf-8') as logf:\n"
+        "    logf.write(' '.join(args) + '\\n')\n"
+        "out_path = args[-1]\n"
+        "if 'pcm_s16le' in args:\n"
+        "    sr = 16000\n"
+        "    frames = bytearray()\n"
+        "    for i in range(sr * 4):\n"
+        "        sample = int(8000 * math.sin(2 * math.pi * 500 * i / sr)) if sr <= i < sr * 3 else 0\n"
+        "        frames.extend(struct.pack('<h', sample))\n"
+        "    with wave.open(out_path, 'wb') as wf:\n"
+        "        wf.setnchannels(1)\n"
+        "        wf.setsampwidth(2)\n"
+        "        wf.setframerate(sr)\n"
+        "        wf.writeframes(bytes(frames))\n"
+        "else:\n"
+        "    sys.stdin.buffer.read()\n"
+        "    with open(out_path, 'wb') as out:\n"
+        "        out.write(b'RIFF_ADPCM')\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+    monkeypatch.setenv("FFMPEG_LOG_FILE", str(log_path))
+    monkeypatch.setattr("app.audio._find_ffmpeg", lambda: str(fake_ffmpeg))
+
+    # Case A: compressed input runs ffmpeg decode (highpass) then ADPCM encode (dynaudnorm)
+    mp3_path = tmp_path / "lecture.mp3"
+    mp3_path.write_bytes(b"fake-mp3-bytes")
+    work_a = tmp_path / "work_a"
+    work_a.mkdir()
+    res_a = process_audio_for_transcription(
+        mp3_path,
+        work_a,
+        FastEnergyVAD(),
+        max_duration_seconds=600,
+        vad_threshold=0.5,
+        vad_min_speech_ms=250,
+        vad_min_silence_ms=400,
+        vad_speech_pad_ms=200,
+    )
+    assert res_a.no_speech is False
+
+    calls_a = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(calls_a) == 2
+    assert f"-af {PRE_VAD_AUDIO_FILTER}" in calls_a[0]
+    assert "dynaudnorm" not in calls_a[0]
+    assert f"-af {POST_VAD_AUDIO_FILTER}" in calls_a[1]
+    assert "highpass" not in calls_a[1]
+
+    # Case B: direct 16 kHz PCM16 WAV skips decode, so both filters run post-VAD
+    log_path.unlink()
+    total = SAMPLE_RATE * 4
+    pcm_audio = np.zeros(total, dtype=np.float32)
+    t_seg = np.arange(SAMPLE_RATE * 2, dtype=np.float32) / SAMPLE_RATE
+    pcm_audio[SAMPLE_RATE : SAMPLE_RATE * 3] = 0.25 * np.sin(2 * np.pi * 500.0 * t_seg)
+    wav_path = tmp_path / "direct_16k.wav"
+    write_pcm16_wav(wav_path, pcm_audio)
+    work_b = tmp_path / "work_b"
+    work_b.mkdir()
+    res_b = process_audio_for_transcription(
+        wav_path,
+        work_b,
+        FastEnergyVAD(),
+        max_duration_seconds=600,
+        vad_threshold=0.5,
+        vad_min_speech_ms=250,
+        vad_min_silence_ms=400,
+        vad_speech_pad_ms=200,
+    )
+    assert res_b.no_speech is False
+
+    calls_b = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(calls_b) == 1
+    assert f"-af {PRE_VAD_AUDIO_FILTER},{POST_VAD_AUDIO_FILTER}" in calls_b[0]
+
+
+def test_qwen_asr_language_and_lossless_alignment_projection(monkeypatch) -> None:
+    class _FakeImage:
+        def apt_install(self, *args, **kwargs):
+            return self
+
+        def pip_install(self, *args, **kwargs):
+            return self
+
+        def env(self, *args, **kwargs):
+            return self
+
+        def run_function(self, *args, **kwargs):
+            return self
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def cls(self, *args, **kwargs):
+            return lambda fn: fn
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Image = types.SimpleNamespace(from_registry=lambda *a, **kw: _FakeImage())  # type: ignore[attr-defined]
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.concurrent = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.enter = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    sys.modules.pop("qwen_asr_app", None)
+    qwen_app = importlib.import_module("qwen_asr_app")
+
+    assert qwen_app._normalize_language("ko") == "Korean"
+    assert qwen_app._normalize_language("Korean") == "Korean"
+    assert qwen_app._normalize_language("auto") is None
+    assert qwen_app._normalize_language("mn") is None
+
+    @dataclass
+    class _AlignItem:
+        text: str
+        start_time: float
+        end_time: float
+
+    chunk_text = "자 오늘은 virtual memory 구조에 대해서 살펴보겠습니다. 먼저 page table이 중요합니다."
+    items = [
+        _AlignItem("자", 0.1, 0.3),
+        _AlignItem("오늘은", 0.35, 0.7),
+        _AlignItem("virtual", 0.75, 1.1),
+        _AlignItem("memory", 1.15, 1.5),
+        _AlignItem("구조", 1.55, 1.8),
+        _AlignItem("에", 1.8, 1.9),
+        _AlignItem("대해서", 1.95, 2.3),
+        _AlignItem("살펴보겠습니다", 2.35, 3.0),
+        _AlignItem("먼저", 3.2, 3.5),
+        _AlignItem("page", 3.55, 3.8),
+        _AlignItem("table", 3.85, 4.1),
+        _AlignItem("이", 4.1, 4.2),
+        _AlignItem("중요합니다", 4.25, 4.8),
+    ]
+    segs = qwen_app._project_aligned_segments(chunk_text, items, chunk_offset=30.0, chunk_end=60.0)
+    assert len(segs) == 2
+    assert segs[0]["text"] == "자 오늘은 virtual memory 구조에 대해서 살펴보겠습니다."
+    assert segs[0]["start"] == 30.1 and segs[0]["end"] == 33.0
+    assert segs[1]["text"] == "먼저 page table이 중요합니다."
+    assert segs[1]["start"] == 33.2 and segs[1]["end"] == 34.8
+
+    # Pause gap inside a single unpunctuated sentence snaps cleanly to whitespace
+    pause_text = "여기까지는 복습이고 이제부터 진짜 중요한 내용입니다"
+    pause_items = [
+        _AlignItem("여기", 0.0, 0.2),
+        _AlignItem("까지는", 0.2, 0.5),
+        _AlignItem("복습이고", 0.55, 0.9),
+        _AlignItem("이제부터", 1.8, 2.2),
+        _AlignItem("진짜", 2.25, 2.5),
+        _AlignItem("중요한", 2.55, 2.9),
+        _AlignItem("내용입니다", 2.95, 3.4),
+    ]
+    pause_segs = qwen_app._project_aligned_segments(pause_text, pause_items, 0.0, 10.0)
+    assert [s["text"] for s in pause_segs] == [
+        "여기까지는 복습이고",
+        "이제부터 진짜 중요한 내용입니다",
+    ]
+    assert pause_segs[0]["end"] == 0.9
+    assert pause_segs[1]["start"] == 1.8
+
+    # Empty align items fall back cleanly to chunk span
+    fallback = qwen_app._project_aligned_segments("짧은 테스트.", [], 10.0, 12.5)
+    assert fallback == [{"start": 10.0, "end": 12.5, "text": "짧은 테스트."}]
