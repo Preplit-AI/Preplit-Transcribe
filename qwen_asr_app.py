@@ -282,7 +282,7 @@ def _read_container_memory_gib(min_gib: float = 8.0, max_gib: float = 32.0) -> f
 
 @app.cls(
     image=image,
-    gpu="A10",
+    gpu=["A10", "L4", "L40S", "A100"],
     cpu=(2.0, 4.0),
     memory=(8192, 32768),
     timeout=600,
