@@ -17,7 +17,7 @@
         <span class="brand-mark" aria-hidden="true">PT</span>
         <div>
           <p class="brand-title">Preplit Transcribe</p>
-          <p class="brand-subtitle">Fast VAD · Modal Whisper v3 Turbo · OpenRouter DeepSeek</p>
+          <p class="brand-subtitle">Fast VAD · Modal Qwen3-ASR-1.7B · OpenRouter DeepSeek</p>
         </div>
       </div>
       <div id="session-controls" class="session-controls" hidden>
@@ -172,7 +172,7 @@
 
             <div class="field">
               <label for="course-keywords">Course keywords (optional)</label>
-              <span id="course-keywords-hint" class="hint">Domain terms passed to Whisper initial_prompt (e.g., B-tree, pointer, 정규화).</span>
+              <span id="course-keywords-hint" class="hint">Domain terms passed to Qwen3-ASR context prompt (e.g., B-tree, pointer, 정규화).</span>
               <input
                 type="text"
                 id="course-keywords"
@@ -240,7 +240,7 @@
             <strong id="stat-language" class="stat-value">-</strong>
           </div>
           <div class="stat-card">
-            <span class="stat-label">Modal GPU &amp; cost</span>
+            <span class="stat-label">Modal compute &amp; cost</span>
             <strong id="stat-modal" class="stat-value">-</strong>
           </div>
           <div class="stat-card">

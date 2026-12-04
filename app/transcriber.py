@@ -24,21 +24,25 @@ _MAX_REDIRECT_HOPS = 20
 _RETRY_ELAPSED_CUTOFF_SECONDS = 8.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
-# Modal GPU $/sec (includes ~4 vCPU + 8 GiB RAM container overhead)
-_GPU_RATES_PER_SEC: tuple[tuple[str, float], ...] = (
-    ("B200", 0.001780),
-    ("H200", 0.001305),
-    ("H100", 0.001141),
-    ("A100-80", 0.000738),
-    ("A100 80", 0.000738),
-    ("80GB", 0.000738),
-    ("A100", 0.000627),
-    ("L40S", 0.000586),
-    ("A10", 0.000350),
-    ("L4", 0.000266),
-    ("T4", 0.000208),
+# Modal list rates ($/sec): GPU + physical CPU cores + GiB RAM
+_GPU_ONLY_RATES_PER_SEC: tuple[tuple[str, float], ...] = (
+    ("B200", 0.001736),
+    ("H200", 0.001261),
+    ("H100", 0.001097),
+    ("A100-80", 0.000694),
+    ("A100 80", 0.000694),
+    ("80GB", 0.000694),
+    ("A100", 0.000583),
+    ("L40S", 0.000542),
+    ("A10", 0.000306),
+    ("L4", 0.000222),
+    ("T4", 0.000164),
 )
-_DEFAULT_GPU_RATE_PER_SEC = 0.000266
+_DEFAULT_GPU_ONLY_RATE_PER_SEC = 0.000222
+_MODAL_CPU_RATE_PER_CORE_SEC = 0.0000131
+_MODAL_MEM_RATE_PER_GIB_SEC = 0.00000222
+_DEFAULT_MODAL_CPU_CORES = 2.0
+_DEFAULT_MODAL_MEM_GIB = 10.0
 
 
 def _finite_float_or_none(value: Any) -> float | None:
@@ -56,14 +60,23 @@ def _finite_nonneg_float_or_none(value: Any) -> float | None:
     return fval
 
 
-def _estimate_modal_cost_usd(gpu: str | None, processing_sec: float) -> float:
+def _estimate_modal_cost_usd(
+    gpu: str | None,
+    processing_sec: float,
+    *,
+    cpu_cores: float | None = None,
+    memory_gib: float | None = None,
+) -> float:
     upper = (gpu or "").upper()
-    rate = _DEFAULT_GPU_RATE_PER_SEC
-    for token, token_rate in _GPU_RATES_PER_SEC:
+    gpu_rate = _DEFAULT_GPU_ONLY_RATE_PER_SEC
+    for token, token_rate in _GPU_ONLY_RATES_PER_SEC:
         if token in upper:
-            rate = token_rate
+            gpu_rate = token_rate
             break
-    return round(max(0.0, processing_sec) * rate, 5)
+    eff_cpu = _DEFAULT_MODAL_CPU_CORES if cpu_cores is None else max(0.0, cpu_cores)
+    eff_mem = _DEFAULT_MODAL_MEM_GIB if memory_gib is None else max(0.0, memory_gib)
+    total_rate = gpu_rate + eff_cpu * _MODAL_CPU_RATE_PER_CORE_SEC + eff_mem * _MODAL_MEM_RATE_PER_GIB_SEC
+    return round(max(0.0, processing_sec) * total_rate, 5)
 
 
 class TranscriptionError(Exception):
@@ -315,9 +328,16 @@ class ModalWhisperTranscriber(TranscriberProvider):
         if proc_sec is None:
             proc_sec = wall_elapsed
 
+        cpu_cores = _finite_nonneg_float_or_none(data.get("cpu_cores"))
+        memory_gib = _finite_nonneg_float_or_none(data.get("memory_gib"))
         cost_usd = _finite_nonneg_float_or_none(data.get("estimated_cost_usd"))
         if cost_usd is None and proc_sec is not None:
-            cost_usd = _estimate_modal_cost_usd(gpu, proc_sec)
+            cost_usd = _estimate_modal_cost_usd(
+                gpu,
+                proc_sec,
+                cpu_cores=cpu_cores,
+                memory_gib=memory_gib,
+            )
 
         raw_text = data.get("text")
         text_val = str(raw_text).strip() if isinstance(raw_text, str) and raw_text.strip() else None

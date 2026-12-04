@@ -21,6 +21,7 @@ from app.audio import (
     InvalidAudioError,
     SileroVADOnnx,
     UploadTooLargeError,
+    probe_audio_duration_seconds,
     process_audio_for_transcription,
     save_upload_safely,
 )
@@ -178,6 +179,7 @@ async def _execute_pipeline_from_saved_file(
             jobs.update_stage(job_id, stage_text, audio_stats=audio_stats)
 
     r2_key: str | None = None
+    r2_cleanup_task: asyncio.Task[bool] | None = None
     r2_deleted = True
     audio_deleted = False
 
@@ -185,6 +187,7 @@ async def _execute_pipeline_from_saved_file(
     http_client: httpx.AsyncClient = app_state.http_client
     vad_label = "Fast VAD" if isinstance(vad, FastEnergyVAD) else "Silero VAD"
     warmup_task: asyncio.Task[None] | None = None
+    warmup_scheduled = False
     pipeline_closed = False
     vad_phase_active = True
     warmup_info: dict[str, Any] = {
@@ -201,12 +204,17 @@ async def _execute_pipeline_from_saved_file(
         warmup_info["status"] = await send_modal_warmup(settings, http_client)
         warmup_info["done_at"] = time.perf_counter()
 
-    def _schedule_warmup(orig_dur_sec: float) -> None:
-        nonlocal warmup_task
-        if pipeline_closed:
+    def _schedule_warmup(
+        orig_dur_sec: float,
+        *,
+        pre_decode: bool,
+        is_direct_pcm: bool = False,
+    ) -> None:
+        nonlocal warmup_task, warmup_scheduled
+        if pipeline_closed or warmup_scheduled:
             return
-        if vad_phase_active:
-            _stage(f"Trimming silence locally ({vad_label}) & compressing audio...")
+        if orig_dur_sec <= 0.0 or orig_dur_sec > settings.max_audio_duration_seconds + 2.0:
+            return
         if not (
             settings.modal_endpoint_url.strip()
             and settings.modal_proxy_key.strip()
@@ -214,8 +222,14 @@ async def _execute_pipeline_from_saved_file(
         ):
             warmup_info["status"] = "unconfigured"
             return
-        est_remaining = (max(0.0, orig_dur_sec) / 3600.0) * 3.2
-        delay_sec = round(max(0.0, est_remaining - 5.0), 2)
+        if pre_decode:
+            rate = 4.0 if is_direct_pcm else 7.5
+            est_remaining = (orig_dur_sec / 3600.0) * rate
+        else:
+            est_remaining = (orig_dur_sec / 3600.0) * 4.3
+        # time warmup so GPU snapshot restore (~6-7s) finishes right as R2 upload ends
+        delay_sec = round(max(0.0, est_remaining - 7.0), 2)
+        warmup_scheduled = True
         warmup_info["delay"] = delay_sec
         warmup_info["status"] = "scheduled"
         warmup_task = asyncio.create_task(_run_warmup(delay_sec))
@@ -228,8 +242,13 @@ async def _execute_pipeline_from_saved_file(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await warmup_task
 
+    def _handle_decoded(orig_dur_sec: float) -> None:
+        if vad_phase_active:
+            _stage(f"Trimming silence locally ({vad_label}) & compressing audio...")
+        _schedule_warmup(orig_dur_sec, pre_decode=False)
+
     def _on_decoded(orig_dur_sec: float) -> None:
-        loop.call_soon_threadsafe(_schedule_warmup, orig_dur_sec)
+        loop.call_soon_threadsafe(_handle_decoded, orig_dur_sec)
 
     def _format_warmup_log(enc_done_at: float | None, r2_done_at: float | None) -> str:
         sent_at = warmup_info.get("sent_at")
@@ -256,6 +275,9 @@ async def _execute_pipeline_from_saved_file(
     try:
         async with semaphore:
             t_vad_start = time.perf_counter()
+            probed = await asyncio.to_thread(probe_audio_duration_seconds, raw_path)
+            if probed is not None:
+                _schedule_warmup(probed[0], pre_decode=True, is_direct_pcm=probed[1])
             _stage("Decoding audio (ffmpeg)...")
             try:
                 processed = await asyncio.to_thread(
@@ -333,9 +355,10 @@ async def _execute_pipeline_from_saved_file(
 
         t_modal_start = t_r2_done
         _stage(
-            "Transcribing on Modal GPU (Whisper large-v3-turbo)...",
+            "Transcribing on Modal GPU (Qwen3-ASR-1.7B)...",
             audio_stats=processed.stats,
         )
+        transcribe_succeeded = False
         try:
             try:
                 raw_result = await orchestrator.transcribe(
@@ -344,6 +367,7 @@ async def _execute_pipeline_from_saved_file(
                     course_keywords=clean_keywords,
                     language_mode=valid_language_mode,
                 )
+                transcribe_succeeded = True
             except TranscriptionConfigurationError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -355,19 +379,29 @@ async def _execute_pipeline_from_saved_file(
                     detail=f"Transcription failed: {exc}",
                 ) from exc
         finally:
-            # wipe R2 and local temp files right after modal finishes
-            if r2_key is not None:
-                r2_deleted = await _cleanup_r2_object(storage, r2_key)
-                r2_key = None
             processed.trimmed_path.unlink(missing_ok=True)
             shutil.rmtree(work_dir, ignore_errors=True)
+            if r2_key is not None:
+                if transcribe_succeeded:
+                    r2_cleanup_task = asyncio.create_task(_cleanup_r2_object(storage, r2_key))
+                    r2_key = None
+                else:
+                    r2_deleted = await _cleanup_r2_object(storage, r2_key)
+                    r2_key = None
             audio_deleted = (not work_dir.exists()) and r2_deleted
+        if r2_cleanup_task is not None:
+            # yield once so fast cleanups finish right away and R2 deletion runs concurrently with OpenRouter
+            await asyncio.sleep(0)
         modal_elapsed = time.perf_counter() - t_modal_start
     finally:
         await _cancel_warmup()
         if r2_key is not None:
             r2_deleted = await _cleanup_r2_object(storage, r2_key)
             r2_key = None
+        if r2_cleanup_task is not None and not transcribe_succeeded:
+            with contextlib.suppress(Exception):
+                r2_deleted = await r2_cleanup_task
+            r2_cleanup_task = None
         shutil.rmtree(work_dir, ignore_errors=True)
         audio_deleted = (not work_dir.exists()) and r2_deleted
 
@@ -379,7 +413,7 @@ async def _execute_pipeline_from_saved_file(
 
     warnings: list[str] = []
     if not full_text:
-        warnings.append("No transcribable speech words returned by Whisper.")
+        warnings.append("No transcribable speech words returned by transcriber.")
     summary = None
     translated_text: str | None = None
 
@@ -387,52 +421,62 @@ async def _execute_pipeline_from_saved_file(
     want_translation = translate_transcript and bool(full_text)
     openrouter_elapsed = 0.0
 
-    if want_summary or want_translation:
-        t_or_start = time.perf_counter()
-        if want_summary and want_translation:
-            or_stage = "R2 audio deleted · Generating DeepSeek summary & translation..."
-        elif want_translation:
-            or_stage = "R2 audio deleted · Translating full transcript (DeepSeek)..."
-        else:
-            or_stage = "R2 audio deleted · Generating DeepSeek V4.1 summary..."
-        _stage(or_stage, audio_stats=processed.stats)
-        tasks = []
-        task_keys = []
-        if want_summary:
-            task_keys.append("summary")
-            tasks.append(
-                summarizer.summarize(
-                    full_text,
-                    target_summary_language,
-                    raw_result.language,
-                    course_keywords=clean_keywords,
-                )
-            )
-        if want_translation:
-            translation_input = _build_paragraph_hinted_transcript(segments, full_text)
-            task_keys.append("translation")
-            tasks.append(
-                summarizer.translate_transcript(
-                    translation_input,
-                    target_summary_language,
-                    course_keywords=clean_keywords,
-                )
-            )
-
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for key, res in zip(task_keys, results):
-            if isinstance(res, BaseException):
-                if key == "summary":
-                    logger.warning("OpenRouter summarization failed: %s", res)
-                    warnings.append(f"Summary generation failed: {res}")
-                else:
-                    logger.warning("OpenRouter transcript translation failed: %s", res)
-                    warnings.append(f"Transcript translation failed: {res}")
-            elif key == "summary":
-                summary = res
+    try:
+        if want_summary or want_translation:
+            t_or_start = time.perf_counter()
+            if want_summary and want_translation:
+                or_stage = "Generating DeepSeek summary & translation..."
+            elif want_translation:
+                or_stage = "Translating full transcript (DeepSeek)..."
             else:
-                translated_text = str(res) or None
-        openrouter_elapsed = time.perf_counter() - t_or_start
+                or_stage = "Generating DeepSeek V4.1 summary..."
+            _stage(or_stage, audio_stats=processed.stats)
+            tasks = []
+            task_keys = []
+            if want_summary:
+                task_keys.append("summary")
+                tasks.append(
+                    summarizer.summarize(
+                        full_text,
+                        target_summary_language,
+                        raw_result.language,
+                        course_keywords=clean_keywords,
+                    )
+                )
+            if want_translation:
+                translation_input = _build_paragraph_hinted_transcript(segments, full_text)
+                task_keys.append("translation")
+                tasks.append(
+                    summarizer.translate_transcript(
+                        translation_input,
+                        target_summary_language,
+                        course_keywords=clean_keywords,
+                    )
+                )
+
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for key, res in zip(task_keys, results):
+                if isinstance(res, BaseException):
+                    if key == "summary":
+                        logger.warning("OpenRouter summarization failed: %s", res)
+                        warnings.append(f"Summary generation failed: {res}")
+                    else:
+                        logger.warning("OpenRouter transcript translation failed: %s", res)
+                        warnings.append(f"Transcript translation failed: {res}")
+                elif key == "summary":
+                    summary = res
+                else:
+                    translated_text = str(res) or None
+            openrouter_elapsed = time.perf_counter() - t_or_start
+    finally:
+        if r2_cleanup_task is not None:
+            try:
+                r2_deleted = await r2_cleanup_task
+            except Exception as exc:
+                logger.warning("Failed to delete R2 object cleanly: %s", exc)
+                r2_deleted = False
+            r2_cleanup_task = None
+        audio_deleted = (not work_dir.exists()) and r2_deleted
 
     response_payload = TranscribeResponse(
         detected_language=raw_result.language,

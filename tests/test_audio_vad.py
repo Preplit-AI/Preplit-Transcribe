@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import importlib
+import sys
+import types
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from app.audio import (
+    POST_VAD_AUDIO_FILTER,
+    PRE_VAD_AUDIO_FILTER,
     SAMPLE_RATE,
     SPACER_SAMPLES,
     FastEnergyVAD,
@@ -14,6 +21,7 @@ from app.audio import (
     SileroVADOnnx,
     TimestampMap,
     _stream_trimmed_to_adpcm,
+    probe_audio_duration_seconds,
     process_audio_for_transcription,
 )
 from app.config import DEFAULT_VAD_MODEL_PATH
@@ -339,3 +347,176 @@ def test_fast_energy_vad_detects_sparse_speech_in_long_silence(tmp_path: Path) -
     assert res.stats.trimmed_duration_seconds < 3.0
     mapped = res.timestamp_map.map_segments([{"start": 0.2, "end": 1.0, "text": "brief phrase"}])
     assert 99.5 <= mapped[0].start <= 100.5
+
+
+def test_ffmpeg_audio_filters_pre_and_post_vad(tmp_path: Path, monkeypatch) -> None:
+    log_path = tmp_path / "ffmpeg_calls.log"
+    fake_ffmpeg = tmp_path / "fake_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "#!/usr/bin/env python3\n"
+        "import math, os, struct, sys, wave\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['FFMPEG_LOG_FILE'], 'a', encoding='utf-8') as logf:\n"
+        "    logf.write(' '.join(args) + '\\n')\n"
+        "out_path = args[-1]\n"
+        "if 'pcm_s16le' in args:\n"
+        "    sr = 16000\n"
+        "    frames = bytearray()\n"
+        "    for i in range(sr * 4):\n"
+        "        sample = int(8000 * math.sin(2 * math.pi * 500 * i / sr)) if sr <= i < sr * 3 else 0\n"
+        "        frames.extend(struct.pack('<h', sample))\n"
+        "    with wave.open(out_path, 'wb') as wf:\n"
+        "        wf.setnchannels(1)\n"
+        "        wf.setsampwidth(2)\n"
+        "        wf.setframerate(sr)\n"
+        "        wf.writeframes(bytes(frames))\n"
+        "else:\n"
+        "    sys.stdin.buffer.read()\n"
+        "    with open(out_path, 'wb') as out:\n"
+        "        out.write(b'RIFF_ADPCM')\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+    monkeypatch.setenv("FFMPEG_LOG_FILE", str(log_path))
+    monkeypatch.setattr("app.audio._find_ffmpeg", lambda: str(fake_ffmpeg))
+
+    # Case A: compressed input runs ffmpeg decode (highpass) then ADPCM encode (dynaudnorm)
+    mp3_path = tmp_path / "lecture.mp3"
+    mp3_path.write_bytes(b"fake-mp3-bytes")
+    work_a = tmp_path / "work_a"
+    work_a.mkdir()
+    res_a = process_audio_for_transcription(
+        mp3_path,
+        work_a,
+        FastEnergyVAD(),
+        max_duration_seconds=600,
+        vad_threshold=0.5,
+        vad_min_speech_ms=250,
+        vad_min_silence_ms=400,
+        vad_speech_pad_ms=200,
+    )
+    assert res_a.no_speech is False
+
+    calls_a = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(calls_a) == 2
+    assert f"-af {PRE_VAD_AUDIO_FILTER}" in calls_a[0]
+    assert "dynaudnorm" not in calls_a[0]
+    assert f"-af {POST_VAD_AUDIO_FILTER}" in calls_a[1]
+    assert "highpass" not in calls_a[1]
+
+    # Case B: direct 16 kHz PCM16 WAV skips decode, so both filters run post-VAD
+    log_path.unlink()
+    total = SAMPLE_RATE * 4
+    pcm_audio = np.zeros(total, dtype=np.float32)
+    t_seg = np.arange(SAMPLE_RATE * 2, dtype=np.float32) / SAMPLE_RATE
+    pcm_audio[SAMPLE_RATE : SAMPLE_RATE * 3] = 0.25 * np.sin(2 * np.pi * 500.0 * t_seg)
+    wav_path = tmp_path / "direct_16k.wav"
+    write_pcm16_wav(wav_path, pcm_audio)
+    work_b = tmp_path / "work_b"
+    work_b.mkdir()
+    res_b = process_audio_for_transcription(
+        wav_path,
+        work_b,
+        FastEnergyVAD(),
+        max_duration_seconds=600,
+        vad_threshold=0.5,
+        vad_min_speech_ms=250,
+        vad_min_silence_ms=400,
+        vad_speech_pad_ms=200,
+    )
+    assert res_b.no_speech is False
+
+    calls_b = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(calls_b) == 1
+    assert f"-af {PRE_VAD_AUDIO_FILTER},{POST_VAD_AUDIO_FILTER}" in calls_b[0]
+
+
+def test_qwen_asr_language_sentence_segments_and_ssrf_validation(monkeypatch) -> None:
+    class _FakeImage:
+        def apt_install(self, *args, **kwargs):
+            return self
+
+        def pip_install(self, *args, **kwargs):
+            return self
+
+        def env(self, *args, **kwargs):
+            return self
+
+        def run_function(self, *args, **kwargs):
+            return self
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def cls(self, *args, **kwargs):
+            return lambda fn: fn
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Image = types.SimpleNamespace(from_registry=lambda *a, **kw: _FakeImage())  # type: ignore[attr-defined]
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.concurrent = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.enter = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.exit = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    sys.modules.pop("qwen_asr_app", None)
+    qwen_app = importlib.import_module("qwen_asr_app")
+
+    assert qwen_app._normalize_language("ko") == "Korean"
+    assert qwen_app._normalize_language("Korean") == "Korean"
+    assert qwen_app._normalize_language("auto") is None
+    assert qwen_app._normalize_language("mn") is None
+
+    chunk_text = "자 오늘은 virtual memory 구조에 대해서 살펴보겠습니다. 먼저 page table이 중요합니다."
+    segs = qwen_app._segment_chunk_text(chunk_text, chunk_start=30.0, chunk_end=60.0)
+    assert len(segs) == 2
+    assert segs[0]["text"] == "자 오늘은 virtual memory 구조에 대해서 살펴보겠습니다."
+    assert segs[1]["text"] == "먼저 page table이 중요합니다."
+    assert segs[0]["start"] == 30.0
+    assert segs[0]["end"] == segs[1]["start"]
+    assert segs[-1]["end"] == 60.0
+    assert 30.0 < segs[0]["end"] < 60.0
+
+    # Single unpunctuated chunk spans [chunk_start, chunk_end]; empty returns []
+    assert qwen_app._segment_chunk_text("짧은 테스트", 10.0, 12.5) == [
+        {"start": 10.0, "end": 12.5, "text": "짧은 테스트"}
+    ]
+    assert qwen_app._segment_chunk_text("   ", 0.0, 5.0) == []
+
+    # SSRF validation blocks loopback, mapped IPv6 metadata, 0.0.0.0, .internal, and non-http schemes
+    parsed = qwen_app._validate_remote_url("https://acct.r2.cloudflarestorage.com/audio.wav")
+    assert parsed.hostname == "acct.r2.cloudflarestorage.com"
+    for bad_url in (
+        "http://127.0.0.1/a.wav",
+        "https://[::ffff:169.254.169.254]/latest",
+        "http://0.0.0.0/a.wav",
+        "https://worker.internal/a.wav",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            qwen_app._validate_remote_url(bad_url)
+
+
+def test_probe_audio_duration_seconds_direct_wav_and_ffprobe(tmp_path: Path, monkeypatch) -> None:
+    wav_path = tmp_path / "direct.wav"
+    write_pcm16_wav(wav_path, np.zeros(SAMPLE_RATE * 3, dtype=np.float32))
+    assert probe_audio_duration_seconds(wav_path) == (3.0, True)
+
+    fake_mp3 = tmp_path / "lecture.mp3"
+    fake_mp3.write_bytes(b"ID3")
+
+    fake_ffprobe = tmp_path / "fake_ffprobe"
+    fake_ffprobe.write_text("#!/usr/bin/env python3\nprint('3874.61')\n", encoding="utf-8")
+    fake_ffprobe.chmod(0o755)
+    monkeypatch.setattr("app.audio._find_ffprobe", lambda: str(fake_ffprobe))
+    assert probe_audio_duration_seconds(fake_mp3) == (3874.61, False)
+
+    fake_na = tmp_path / "fake_ffprobe_na"
+    fake_na.write_text("#!/usr/bin/env python3\nprint('N/A')\n", encoding="utf-8")
+    fake_na.chmod(0o755)
+    monkeypatch.setattr("app.audio._find_ffprobe", lambda: str(fake_na))
+    assert probe_audio_duration_seconds(fake_mp3) is None
+
+    monkeypatch.setattr("app.audio._find_ffprobe", lambda: None)
+    assert probe_audio_duration_seconds(fake_mp3) is None

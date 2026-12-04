@@ -24,7 +24,7 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Syntax check
-        run: python -m py_compile whisper_app.py app/*.py
+        run: python -m py_compile whisper_app.py qwen_asr_app.py app/*.py
 
       - name: Run pytest
         run: pytest -v
