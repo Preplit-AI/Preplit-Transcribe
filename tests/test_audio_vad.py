@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from app.audio import (
     POST_VAD_AUDIO_FILTER,
@@ -20,6 +21,7 @@ from app.audio import (
     SileroVADOnnx,
     TimestampMap,
     _stream_trimmed_to_adpcm,
+    probe_audio_duration_seconds,
     process_audio_for_transcription,
 )
 from app.config import DEFAULT_VAD_MODEL_PATH
@@ -455,6 +457,7 @@ def test_qwen_asr_language_and_lossless_alignment_projection(monkeypatch) -> Non
     fake_modal.App = _FakeApp  # type: ignore[attr-defined]
     fake_modal.concurrent = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
     fake_modal.enter = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.exit = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
     fake_modal.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
     sys.modules.pop("qwen_asr_app", None)
@@ -516,3 +519,98 @@ def test_qwen_asr_language_and_lossless_alignment_projection(monkeypatch) -> Non
     # Empty align items fall back cleanly to chunk span
     fallback = qwen_app._project_aligned_segments("짧은 테스트.", [], 10.0, 12.5)
     assert fallback == [{"start": 10.0, "end": 12.5, "text": "짧은 테스트."}]
+
+
+def test_qwen_asr_align_spans_and_ssrf_validation(monkeypatch) -> None:
+    class _FakeImage:
+        def apt_install(self, *args, **kwargs):
+            return self
+
+        def pip_install(self, *args, **kwargs):
+            return self
+
+        def env(self, *args, **kwargs):
+            return self
+
+        def run_function(self, *args, **kwargs):
+            return self
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def cls(self, *args, **kwargs):
+            return lambda fn: fn
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Image = types.SimpleNamespace(from_registry=lambda *a, **kw: _FakeImage())  # type: ignore[attr-defined]
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.concurrent = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.enter = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.exit = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    fake_modal.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    sys.modules.pop("qwen_asr_app", None)
+    qwen_app = importlib.import_module("qwen_asr_app")
+
+    @dataclass
+    class _AsrRes:
+        text: str
+        language: str | None
+
+    step = 30 * SAMPLE_RATE
+    # 5 contiguous Korean chunks -> spans of [4, 1], then empty, then 2 contiguous, then "mn" (unaligned), then 1 Korean
+    chunks = [(i * step, (i + 1) * step, float(i * 30), float((i + 1) * 30)) for i in range(9)]
+    asr_results = [
+        _AsrRes("한글1", "Korean"),
+        _AsrRes("한글2", "Korean"),
+        _AsrRes("한글3", "Korean"),
+        _AsrRes("한글4", "Korean"),
+        _AsrRes("한글5", "Korean"),
+        _AsrRes("", "Korean"),
+        _AsrRes("Eng1", "English"),
+        _AsrRes("Монгол", "Mongolian"),
+        _AsrRes("끝", "Korean"),
+    ]
+    spans = qwen_app._build_align_spans(chunks, asr_results, forced_language=None)
+    assert [len(s["chunks"]) for s in spans] == [4, 1, 1, 1, 1]
+    assert [s["align_lang"] for s in spans] == ["Korean", "Korean", "English", None, "Korean"]
+    assert spans[0]["start_sec"] == 0.0 and spans[0]["end_sec"] == 120.0
+    assert spans[3]["texts"] == ["Монгол"]
+
+    # SSRF validation blocks loopback, mapped IPv6 metadata, 0.0.0.0, .internal, and non-http schemes
+    parsed = qwen_app._validate_remote_url("https://acct.r2.cloudflarestorage.com/audio.wav")
+    assert parsed.hostname == "acct.r2.cloudflarestorage.com"
+    for bad_url in (
+        "http://127.0.0.1/a.wav",
+        "https://[::ffff:169.254.169.254]/latest",
+        "http://0.0.0.0/a.wav",
+        "https://worker.internal/a.wav",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            qwen_app._validate_remote_url(bad_url)
+
+
+def test_probe_audio_duration_seconds_direct_wav_and_ffprobe(tmp_path: Path, monkeypatch) -> None:
+    wav_path = tmp_path / "direct.wav"
+    write_pcm16_wav(wav_path, np.zeros(SAMPLE_RATE * 3, dtype=np.float32))
+    assert probe_audio_duration_seconds(wav_path) == (3.0, True)
+
+    fake_mp3 = tmp_path / "lecture.mp3"
+    fake_mp3.write_bytes(b"ID3")
+
+    fake_ffprobe = tmp_path / "fake_ffprobe"
+    fake_ffprobe.write_text("#!/usr/bin/env python3\nprint('3874.61')\n", encoding="utf-8")
+    fake_ffprobe.chmod(0o755)
+    monkeypatch.setattr("app.audio._find_ffprobe", lambda: str(fake_ffprobe))
+    assert probe_audio_duration_seconds(fake_mp3) == (3874.61, False)
+
+    fake_na = tmp_path / "fake_ffprobe_na"
+    fake_na.write_text("#!/usr/bin/env python3\nprint('N/A')\n", encoding="utf-8")
+    fake_na.chmod(0o755)
+    monkeypatch.setattr("app.audio._find_ffprobe", lambda: str(fake_na))
+    assert probe_audio_duration_seconds(fake_mp3) is None
+
+    monkeypatch.setattr("app.audio._find_ffprobe", lambda: None)
+    assert probe_audio_duration_seconds(fake_mp3) is None

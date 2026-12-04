@@ -1,8 +1,9 @@
 from collections import Counter
 import ipaddress
+import math
 import os
 import re
-import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -18,9 +19,14 @@ ALIGNER_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B"
 ALIGNER_MODEL_DIR = "/models/qwen3-forced-aligner-0.6b"
 
 SAMPLING_RATE = 16000
+MAX_AUDIO_SECONDS = 14400
+MAX_AUDIO_SAMPLES = MAX_AUDIO_SECONDS * SAMPLING_RATE
 CHUNK_SECONDS = 30
 CHUNK_SAMPLES = CHUNK_SECONDS * SAMPLING_RATE
-DEFAULT_BATCH_SIZE = 16
+MAX_ASR_CONCURRENCY = 112
+ALIGN_SPAN_CHUNKS = 4
+ALIGN_BATCH_SIZE = 10
+_MAX_CONTEXT_CHARS = 1000
 _MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 _BLOCKED_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"}
 
@@ -125,7 +131,7 @@ image = (
         "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04",
         add_python="3.11",
     )
-    .apt_install("ffmpeg", "libsndfile1")
+    .apt_install("ffmpeg", "libsndfile1", "build-essential")
     .pip_install(
         "qwen-asr[vllm]",
         "huggingface-hub>=0.25.0",
@@ -134,7 +140,6 @@ image = (
     )
     .env(
         {
-            # single-process vLLM so Modal GPU snapshots checkpoint cleanly
             "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
             "HF_HUB_DISABLE_TELEMETRY": "1",
         }
@@ -156,21 +161,63 @@ def _normalize_language(raw_lang: object) -> str | None:
     return _QWEN_CANONICAL_LANGS.get(cleaned)
 
 
-def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and _is_disallowed_ip(mapped):
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _validate_remote_url(url: str, *, resolve_dns: bool = False) -> urllib.parse.SplitResult:
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").strip().lower()
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not host:
         raise ValueError("audio_url must be a valid http(s) URL")
     if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError("audio_url points to a disallowed local host")
+
+    clean_host = host.split("%", 1)[0]
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        ip = ipaddress.ip_address(clean_host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _is_disallowed_ip(ip):
             raise ValueError("audio_url points to a disallowed IP address")
-    except ValueError as exc:
-        if "disallowed IP" in str(exc):
-            raise
+        return parsed
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror as exc:
+            raise ValueError(f"Could not resolve audio_url host: {host}") from exc
+        for info in infos:
+            addr = info[4][0].split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr)
+            except ValueError:
+                continue
+            if _is_disallowed_ip(resolved_ip):
+                raise ValueError("audio_url resolved to a disallowed IP address")
+
     return parsed
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_remote_url(target, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, target)
 
 
 def _to_iso_lang(qwen_lang: object) -> str | None:
@@ -185,7 +232,7 @@ def _to_iso_lang(qwen_lang: object) -> str | None:
 def _extract_align_items(raw_ts: object) -> list:
     if raw_ts is None:
         return []
-    if hasattr(raw_ts, "items"):
+    if hasattr(raw_ts, "items") and not callable(raw_ts.items):
         raw_ts = raw_ts.items
     if not isinstance(raw_ts, (list, tuple)):
         return []
@@ -246,8 +293,12 @@ def _project_aligned_segments(
         tok = str(getattr(item, "text", "") or "").strip()
         if not tok:
             continue
-        t_start = max(chunk_offset, min(chunk_end, chunk_offset + float(item.start_time)))
-        t_end = max(t_start, min(chunk_end, chunk_offset + float(item.end_time)))
+        raw_s = float(item.start_time)
+        raw_e = float(item.end_time)
+        if not (math.isfinite(raw_s) and math.isfinite(raw_e)):
+            continue
+        t_start = max(chunk_offset, min(chunk_end, chunk_offset + raw_s))
+        t_end = max(t_start, min(chunk_end, chunk_offset + raw_e))
         pos = lower_text.find(tok.lower(), cursor, min(len(clean_text), cursor + 80))
         if pos != -1:
             anchors.append((pos, pos + len(tok), t_start, t_end))
@@ -310,13 +361,69 @@ def _project_aligned_segments(
     return segments
 
 
+def _build_align_spans(
+    chunks: list[tuple[int, int, float, float]],
+    asr_results: list,
+    forced_language: str | None,
+    *,
+    max_span_chunks: int = ALIGN_SPAN_CHUNKS,
+) -> list[dict]:
+    spans: list[dict] = []
+    cur: dict | None = None
+
+    for (start_sample, end_sample, c_start, c_end), res in zip(chunks, asr_results):
+        text = str(getattr(res, "text", "") or "").strip()
+        if not text:
+            if cur is not None:
+                spans.append(cur)
+                cur = None
+            continue
+
+        align_lang = forced_language or _normalize_language(getattr(res, "language", None))
+        can_align = bool(align_lang and align_lang.lower() in _ALIGNER_SUPPORTED_LANGS)
+
+        if (
+            can_align
+            and cur is not None
+            and cur["align_lang"] == align_lang
+            and len(cur["chunks"]) < max_span_chunks
+            and cur["end_sample"] == start_sample
+        ):
+            cur["end_sample"] = end_sample
+            cur["end_sec"] = c_end
+            cur["texts"].append(text)
+            cur["chunks"].append((c_start, c_end, text))
+            continue
+
+        if cur is not None:
+            spans.append(cur)
+
+        cur = {
+            "start_sample": start_sample,
+            "end_sample": end_sample,
+            "start_sec": c_start,
+            "end_sec": c_end,
+            "align_lang": align_lang if can_align else None,
+            "texts": [text],
+            "chunks": [(c_start, c_end, text)],
+        }
+        if not can_align:
+            spans.append(cur)
+            cur = None
+
+    if cur is not None:
+        spans.append(cur)
+    return spans
+
+
 @app.cls(
     image=image,
-    gpu=["A10", "L4", "L40S", "A100"],
+    gpu="A10",
     cpu=(2.0, 4.0),
-    memory=(8192, 16384),
+    memory=(8192, 32768),
     timeout=600,
-    scaledown_window=10,
+    startup_timeout=180,
+    scaledown_window=5,
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},
 )
@@ -324,20 +431,29 @@ def _project_aligned_segments(
 class QwenASRTranscriber:
     @modal.enter(snap=True)
     def load_model(self):
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        # disable NCCL TCPStore heartbeat monitor so restored GPU snapshots don't log Broken pipe against dead snapshot sockets
+        os.environ["TORCH_NCCL_ENABLE_MONITORING"] = "0"
+
+        import gc
         import numpy as np
         import torch
         from qwen_asr import Qwen3ASRModel
 
-        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         self.gpu_lock = threading.Lock()
         self.gpu_name = "unknown"
+        self._vllm_sleeping = False
 
-        # keep GPU memory utilization around 0.65 so ForcedAligner-0.6B fits cleanly alongside vLLM KV cache
+        # compile + capture CUDA graphs once inside the GPU snapshot; 0.64 VRAM fits 112 slots and leaves room for ForcedAligner
         self.model = Qwen3ASRModel.LLM(
             model=ASR_MODEL_DIR,
-            gpu_memory_utilization=0.65,
-            max_inference_batch_size=DEFAULT_BATCH_SIZE,
+            gpu_memory_utilization=0.64,
+            max_model_len=4096,
+            max_num_seqs=MAX_ASR_CONCURRENCY,
+            max_inference_batch_size=-1,
             max_new_tokens=2048,
+            enable_sleep_mode=True,
             forced_aligner=ALIGNER_MODEL_DIR,
             forced_aligner_kwargs={
                 "dtype": torch.bfloat16,
@@ -345,23 +461,44 @@ class QwenASRTranscriber:
             },
         )
 
-        # bake CUDA graphs & aligner kernels into the GPU snapshot
+        # warm up both ASR and ForcedAligner (including soynlp Korean tokenizer) before freezing snapshot
         dummy = np.zeros(SAMPLING_RATE // 2, dtype=np.float32)
         try:
             self.model.transcribe(
                 audio=(dummy, SAMPLING_RATE),
                 language="Korean",
-                return_time_stamps=True,
-            )
-        except Exception:
-            self.model.transcribe(
-                audio=(dummy, SAMPLING_RATE),
-                language="Korean",
                 return_time_stamps=False,
             )
+        except Exception as exc:
+            print(f"[qwen-asr] ASR warmup skipped: {exc}")
+        forced_aligner = getattr(self.model, "forced_aligner", None)
+        if forced_aligner is not None:
+            try:
+                forced_aligner.align(
+                    audio=(dummy, SAMPLING_RATE),
+                    text="테스트",
+                    language="Korean",
+                )
+            except Exception as exc:
+                print(f"[qwen-asr] ForcedAligner warmup skipped: {exc}")
+
+        # sleep vLLM before snapshotting to drop empty KV cache and shrink snapshot restore size
+        vllm_engine = getattr(self.model, "model", None)
+        if vllm_engine is not None and hasattr(vllm_engine, "sleep"):
+            try:
+                vllm_engine.sleep(level=1)
+                self._vllm_sleeping = True
+            except Exception as exc:
+                print(f"[qwen-asr] vLLM sleep skipped before snapshot: {exc}")
+        gc.collect()
+        torch.cuda.empty_cache()
 
     @modal.enter(snap=False)
-    def detect_gpu(self):
+    def wake_up(self):
+        if getattr(self, "_vllm_sleeping", False):
+            self.model.model.wake_up()
+            self._vllm_sleeping = False
+
         try:
             out = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -371,6 +508,46 @@ class QwenASRTranscriber:
             self.gpu_name = out.splitlines()[0] if out else "unknown"
         except Exception:
             self.gpu_name = "unknown"
+
+    @modal.exit()
+    def shutdown(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import gc
+
+        vllm_engine = getattr(getattr(self, "model", None), "model", None)
+        llm_engine = getattr(vllm_engine, "llm_engine", None)
+        engine_core = getattr(llm_engine, "engine_core", None)
+        raw_core = getattr(engine_core, "engine_core", engine_core)
+        executor = getattr(raw_core, "model_executor", None)
+        driver_worker = getattr(executor, "driver_worker", None)
+
+        if engine_core is not None and hasattr(engine_core, "shutdown"):
+            try:
+                engine_core.shutdown()
+            except Exception as exc:
+                print(f"[qwen-asr] engine_core shutdown warning: {exc}")
+
+        # shut down any lingering ThreadPoolExecutor (e.g. WorkerAsyncOutput_0) so Modal exits immediately
+        for holder in (executor, driver_worker, raw_core):
+            if holder is None or not hasattr(holder, "__dict__"):
+                continue
+            for obj in vars(holder).values():
+                if isinstance(obj, ThreadPoolExecutor):
+                    try:
+                        obj.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        pass
+
+        try:
+            import torch.distributed as dist
+
+            if dist.is_available() and dist.is_initialized():
+                dist.destroy_process_group()
+        except Exception:
+            pass
+
+        self.model = None
+        gc.collect()
 
     def _decode_to_float32_16k(self, tmp_path: str, suffix: str):
         import numpy as np
@@ -384,8 +561,13 @@ class QwenASRTranscriber:
                         and wf.getframerate() == SAMPLING_RATE
                         and wf.getcomptype() == "NONE"
                     ):
-                        raw = wf.readframes(wf.getnframes())
+                        nframes = wf.getnframes()
+                        if nframes > MAX_AUDIO_SAMPLES:
+                            raise ValueError(f"Audio duration exceeds maximum limit ({MAX_AUDIO_SECONDS}s).")
+                        raw = wf.readframes(nframes)
                         return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            except ValueError:
+                raise
             except Exception:
                 pass
 
@@ -405,6 +587,8 @@ class QwenASRTranscriber:
                 "1",
                 "-ar",
                 str(SAMPLING_RATE),
+                "-t",
+                str(MAX_AUDIO_SECONDS + 1),
                 "-f",
                 "f32le",
                 "pipe:1",
@@ -416,11 +600,13 @@ class QwenASRTranscriber:
 
     @modal.fastapi_endpoint(method="POST", requires_proxy_auth=True)
     def transcribe(self, payload: dict):
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object")
         if payload.get("warmup"):
             return {"ok": True, "warmed": True, "gpu": self.gpu_name}
 
         audio_url = str(payload.get("audio_url") or "")
-        parsed = _validate_remote_url(audio_url)
+        parsed = _validate_remote_url(audio_url, resolve_dns=True)
 
         language = _normalize_language(payload.get("language") or payload.get("language_mode"))
         context = str(
@@ -428,9 +614,14 @@ class QwenASRTranscriber:
             or payload.get("initial_prompt")
             or payload.get("course_keywords")
             or ""
-        ).strip()
-        raw_bs = payload.get("batch_size")
-        batch_size = max(1, min(DEFAULT_BATCH_SIZE, int(raw_bs if raw_bs is not None else DEFAULT_BATCH_SIZE)))
+        ).strip()[:_MAX_CONTEXT_CHARS]
+        raw_align_bs = payload.get("align_batch_size")
+        align_batch_size = ALIGN_BATCH_SIZE
+        if raw_align_bs is not None and not isinstance(raw_align_bs, bool):
+            try:
+                align_batch_size = max(1, min(ALIGN_BATCH_SIZE, int(raw_align_bs)))
+            except (TypeError, ValueError):
+                align_batch_size = ALIGN_BATCH_SIZE
 
         raw_suffix = os.path.splitext(parsed.path)[1].lower()
         suffix = raw_suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_suffix) else ".audio"
@@ -439,13 +630,14 @@ class QwenASRTranscriber:
 
         try:
             t_dl = time.perf_counter()
+            opener = urllib.request.build_opener(_SafeRedirectHandler)
             req = urllib.request.Request(
                 audio_url,
                 headers={"User-Agent": "Modal-QwenASR-Worker/1.0"},
             )
             total_downloaded = 0
-            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out_file:
-                _validate_remote_url(resp.geturl())
+            with opener.open(req, timeout=60) as resp, open(tmp_path, "wb") as out_file:
+                _validate_remote_url(resp.geturl(), resolve_dns=True)
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -458,74 +650,103 @@ class QwenASRTranscriber:
 
             t0 = time.perf_counter()
             audio = self._decode_to_float32_16k(tmp_path, suffix)
+            decode_seconds = round(time.perf_counter() - t0, 2)
             total_samples = int(audio.shape[0])
+            if total_samples > MAX_AUDIO_SAMPLES:
+                raise ValueError(f"Audio duration exceeds maximum limit ({MAX_AUDIO_SECONDS}s).")
 
             if total_samples < 2:
                 return {
                     "gpu": self.gpu_name,
                     "download_seconds": download_seconds,
-                    "inference_seconds": 0.0,
+                    "decode_seconds": decode_seconds,
+                    "asr_seconds": 0.0,
+                    "align_seconds": 0.0,
+                    "inference_seconds": decode_seconds,
                     "language": _to_iso_lang(language) or "ko",
                     "language_probability": None,
                     "duration": 0.0,
                     "segments": [],
                 }
 
-            chunks = []
+            chunks: list[tuple[int, int, float, float]] = []
             for start_sample in range(0, total_samples, CHUNK_SAMPLES):
                 end_sample = min(start_sample + CHUNK_SAMPLES, total_samples)
                 if end_sample - start_sample < 2:
                     break
-                chunks.append(
-                    (
-                        start_sample / SAMPLING_RATE,
-                        end_sample / SAMPLING_RATE,
-                        (audio[start_sample:end_sample], SAMPLING_RATE),
-                    )
-                )
+                chunks.append((start_sample, end_sample, start_sample / SAMPLING_RATE, end_sample / SAMPLING_RATE))
 
             want_align = (language is None) or (language.lower() in _ALIGNER_SUPPORTED_LANGS)
-            segments: list[dict] = []
-            lang_votes: Counter[str] = Counter()
+            all_audios = [(audio[s:e], SAMPLING_RATE) for s, e, _, _ in chunks]
+            all_langs = [language] * len(chunks) if language is not None else None
+            all_ctx = [context] * len(chunks) if context else ""
 
             with self.gpu_lock:
-                for idx in range(0, len(chunks), batch_size):
-                    sub = chunks[idx : idx + batch_size]
-                    batch_audio = [item[2] for item in sub]
-                    batch_lang = [language] * len(sub) if language is not None else None
-                    batch_ctx = [context] * len(sub) if context else ""
+                if getattr(self, "_vllm_sleeping", False):
+                    self.model.model.wake_up()
+                    self._vllm_sleeping = False
 
-                    try:
-                        results = self.model.transcribe(
-                            audio=batch_audio,
-                            context=batch_ctx,
-                            language=batch_lang,
-                            return_time_stamps=want_align,
+                # pass all chunks together so vLLM's continuous batcher fills all 112 slots without bubbles
+                t_asr = time.perf_counter()
+                asr_results = self.model.transcribe(
+                    audio=all_audios,
+                    context=all_ctx,
+                    language=all_langs,
+                    return_time_stamps=False,
+                )
+                asr_seconds = round(time.perf_counter() - t_asr, 2)
+
+                spans = _build_align_spans(chunks, asr_results, language)
+                align_by_span: dict[int, list] = {}
+                t_align = time.perf_counter()
+                forced_aligner = getattr(self.model, "forced_aligner", None)
+                if want_align and forced_aligner is not None:
+                    to_align = [
+                        (span_idx, span)
+                        for span_idx, span in enumerate(spans)
+                        if span["align_lang"] is not None
+                    ]
+                    for start in range(0, len(to_align), align_batch_size):
+                        batch = to_align[start : start + align_batch_size]
+                        try:
+                            aligned_batch = forced_aligner.align(
+                                audio=[(audio[sp["start_sample"] : sp["end_sample"]], SAMPLING_RATE) for _, sp in batch],
+                                text=[" ".join(sp["texts"]) for _, sp in batch],
+                                language=[sp["align_lang"] for _, sp in batch],
+                            )
+                            for (span_idx, _), aligned_res in zip(batch, aligned_batch):
+                                align_by_span[span_idx] = _extract_align_items(aligned_res)
+                        except Exception as exc:
+                            print(f"[qwen-asr] alignment batch skipped ({len(batch)} spans): {exc}")
+                            try:
+                                import torch
+
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+                align_seconds = round(time.perf_counter() - t_align, 2)
+
+            lang_votes: Counter[str] = Counter()
+            for res in asr_results:
+                detected = _to_iso_lang(getattr(res, "language", None))
+                if detected:
+                    lang_votes[detected] += 1
+
+            segments: list[dict] = []
+            for span_idx, span in enumerate(spans):
+                items = align_by_span.get(span_idx, [])
+                if items:
+                    segments.extend(
+                        _project_aligned_segments(
+                            " ".join(span["texts"]),
+                            items,
+                            span["start_sec"],
+                            span["end_sec"],
                         )
-                    except Exception:
-                        if not want_align:
-                            raise
-                        # fallback if auto language detects a language outside ForcedAligner's 11-lang set
-                        results = self.model.transcribe(
-                            audio=batch_audio,
-                            context=batch_ctx,
-                            language=batch_lang,
-                            return_time_stamps=False,
-                        )
-
-                    for (chunk_start, chunk_end, _), res in zip(sub, results):
-                        detected = _to_iso_lang(getattr(res, "language", None))
-                        if detected:
-                            lang_votes[detected] += 1
-
-                        chunk_text = str(getattr(res, "text", "") or "").strip()
-                        if not chunk_text:
-                            continue
-
-                        align_items = _extract_align_items(getattr(res, "time_stamps", None))
-                        segments.extend(
-                            _project_aligned_segments(chunk_text, align_items, chunk_start, chunk_end)
-                        )
+                    )
+                else:
+                    for c_start, c_end, c_text in span["chunks"]:
+                        segments.append({"start": round(c_start, 3), "end": round(c_end, 3), "text": c_text})
 
             detected_iso = (
                 lang_votes.most_common(1)[0][0]
@@ -533,10 +754,19 @@ class QwenASRTranscriber:
                 else (_to_iso_lang(language) or "ko")
             )
             inference_seconds = round(time.perf_counter() - t0, 2)
+            print(
+                f"[qwen-asr] gpu={self.gpu_name} chunks={len(chunks)} spans={len(spans)} "
+                f"dl={download_seconds:.2f}s dec={decode_seconds:.2f}s "
+                f"asr={asr_seconds:.2f}s align={align_seconds:.2f}s "
+                f"total={inference_seconds:.2f}s"
+            )
 
             return {
                 "gpu": self.gpu_name,
                 "download_seconds": download_seconds,
+                "decode_seconds": decode_seconds,
+                "asr_seconds": asr_seconds,
+                "align_seconds": align_seconds,
                 "inference_seconds": inference_seconds,
                 "language": detected_iso,
                 "language_probability": None,

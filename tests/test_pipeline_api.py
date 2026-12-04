@@ -1023,3 +1023,118 @@ def test_paragraph_translation_pauses_fence_stripping_and_uppercase_tag_escape(
         fallback_text="fallback",
     )
     assert hinted == "Part one. Same paragraph.\n\nPart two after 2.3s pause."
+
+
+def test_pre_decode_warmup_timing_guards_and_parallel_r2_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import logging
+    import app.main as main_mod
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    logged_messages: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            logged_messages.append(record.getMessage())
+
+    app_logger = logging.getLogger("app")
+    list_handler = _ListHandler()
+    app_logger.addHandler(list_handler)
+
+    try:
+        class OkProvider(TranscriberProvider):
+            name = "mock:ok"
+
+            async def transcribe(
+                self,
+                audio_url: str,
+                *,
+                audio_path: Path | None = None,
+                course_keywords: str | None = None,
+                language_mode: str = "auto",
+            ) -> RawTranscriptionResult:
+                return RawTranscriptionResult(
+                    language="ko",
+                    segments=[{"start": 0.0, "end": 1.5, "text": "테스트 음성입니다."}],
+                    provider=self.name,
+                )
+
+        class FailingSummarizer:
+            async def summarize(
+                self,
+                transcript_text: str,
+                summary_language: str,
+                detected_language: str | None = None,
+                course_keywords: str | None = None,
+            ) -> LectureSummary:
+                raise SummarizationError("OpenRouter unavailable")
+
+        settings = make_settings(
+            modal_endpoint_url="https://ws--lecture-transcriber-qwen.modal.run",
+            modal_proxy_key="wk-test",
+            modal_proxy_secret="ws-test",
+            max_audio_duration_seconds=14400,
+        )
+
+        # 1) 4-hour audio schedules warmup with ~23.0s delay and ignores duplicate post-decode callbacks
+        seen_warmups_1 = 0
+
+        async def fake_send_warmup(_settings, _client) -> str:
+            nonlocal seen_warmups_1
+            seen_warmups_1 += 1
+            return "http_200"
+
+        monkeypatch.setattr(main_mod, "send_modal_warmup", fake_send_warmup)
+        monkeypatch.setattr(main_mod, "probe_audio_duration_seconds", lambda _p: (14400.0, False))
+
+        fake_r2 = FakeR2Storage()
+        app = create_app(settings)
+        with TestClient(app) as client:
+            app.state.vad = EnergyVADStub()
+            app.state.storage = fake_r2
+            app.state.orchestrator = TranscriptionOrchestrator(providers=[OkProvider()])
+            app.state.summarizer = FailingSummarizer()
+            resp = client.post(
+                "/api/transcribe",
+                headers={"X-API-Key": "test-internal-key"},
+                data={"summary_language": "English", "skip_summary": "false"},
+                files={"file": ("lecture.wav", make_speech_wav_bytes(), "audio/wav")},
+            )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["r2_deleted"] is True
+        assert body["audio_deleted"] is True
+        assert body["summary"] is None
+        assert any("Summary generation failed" in w for w in body["warnings"])
+        assert not fake_r2.objects
+        assert seen_warmups_1 == 0
+        assert any("warmup=scheduled(delay=23.00s)" in m for m in logged_messages)
+
+        # 2) Over-limit probed duration (> max_audio_duration_seconds) skips warmup completely
+        logged_messages.clear()
+        monkeypatch.setattr(main_mod, "probe_audio_duration_seconds", lambda _p: (20000.0, False))
+        monkeypatch.setattr(
+            main_mod,
+            "process_audio_for_transcription",
+            lambda *_a, **_kw: (_ for _ in ()).throw(main_mod.InvalidAudioError("Audio duration exceeds limit.")),
+        )
+        fake_r2_2 = FakeR2Storage()
+        app_2 = create_app(settings)
+        with TestClient(app_2) as client:
+            app_2.state.vad = EnergyVADStub()
+            app_2.state.storage = fake_r2_2
+            app_2.state.orchestrator = TranscriptionOrchestrator(providers=[OkProvider()])
+            resp_2 = client.post(
+                "/api/transcribe",
+                headers={"X-API-Key": "test-internal-key"},
+                data={"skip_summary": "true"},
+                files={"file": ("lecture.wav", make_speech_wav_bytes(), "audio/wav")},
+            )
+
+        assert resp_2.status_code == 400
+        assert seen_warmups_1 == 0
+    finally:
+        app_logger.removeHandler(list_handler)

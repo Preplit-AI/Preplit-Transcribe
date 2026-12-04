@@ -283,6 +283,68 @@ def _read_pcm16_16k_mono_wav_frames(path: Path) -> int | None:
     return None
 
 
+def _find_ffprobe() -> str | None:
+    ffmpeg_bin = _find_ffmpeg()
+    candidates = [
+        shutil.which("ffprobe"),
+        str(Path(ffmpeg_bin).with_name("ffprobe")) if ffmpeg_bin else None,
+        "/opt/homebrew/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
+        "/usr/bin/ffprobe",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def probe_audio_duration_seconds(raw_path: Path) -> tuple[float, bool] | None:
+    # fast path for 16k PCM16 WAV avoids spawning ffprobe
+    direct_frames = _read_pcm16_16k_mono_wav_frames(raw_path)
+    if direct_frames is not None and direct_frames > 0:
+        return direct_frames / float(SAMPLE_RATE), True
+
+    ffprobe_bin = _find_ffprobe()
+    if ffprobe_bin is None:
+        return None
+
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(raw_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            dur = float(stripped)
+        except ValueError:
+            return None
+        if math.isfinite(dur) and dur > 0.0:
+            return dur, False
+        return None
+    return None
+
+
 def normalize_to_wav16k(raw_path: Path, wav_path: Path, max_duration_seconds: int) -> int:
     try:
         direct_frames = _read_pcm16_16k_mono_wav_frames(raw_path)
