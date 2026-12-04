@@ -245,12 +245,14 @@
     const sizeMB = Math.max(0.05, (sizeBytes || 0) / (1024 * 1024));
 
     const upload = 0.35 + sizeMB / 18.0;
-    const decode = 0.25 + 4.55 * rawHours;
-    const vad_encode = 0.55 * rawHours + 2.15 * speechHours;
-    const r2_upload = 0.30 + 1.35 * speechHours;
-    const modal = 2.20 + 29.8 * speechHours;
+    const decode = 0.20 + 3.45 * rawHours;
+    const vad_encode = 0.25 * rawHours + 2.00 * speechHours;
+    const r2_upload = 0.25 + 1.50 * speechHours;
+    const localPrep = decode + vad_encode + r2_upload;
+    const residualColdStart = Math.max(0, 6.2 - localPrep);
+    const modal = 1.40 + residualColdStart + 11.5 * speechHours;
 
-    const summarySec = skipSummary ? 0 : 4.8 + 3.4 * speechHours;
+    const summarySec = skipSummary ? 0 : 2.2 + 2.0 * speechHours;
     const transRate = COMPACT_TOKEN_LANGS.has(summaryLanguage) ? 48.0 : 65.0;
     const translateSec = translateTranscript ? 3.5 + transRate * speechHours : 0;
     const openrouter = Math.max(summarySec, translateSec);

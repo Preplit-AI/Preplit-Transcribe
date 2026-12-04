@@ -1138,3 +1138,12 @@ def test_pre_decode_warmup_timing_guards_and_parallel_r2_cleanup(
         assert seen_warmups_1 == 0
     finally:
         app_logger.removeHandler(list_handler)
+
+
+def test_estimate_modal_cost_usd_includes_gpu_cpu_and_memory() -> None:
+    from app.transcriber import _estimate_modal_cost_usd
+
+    # Default container footprint (2.0 physical cores + 10.0 GiB RAM) on A10 for 10.0s
+    assert _estimate_modal_cost_usd("NVIDIA A10", 10.0) == 0.00354
+    # Live worker-reported CPU & memory (3.0 physical cores + 12.0 GiB RAM)
+    assert _estimate_modal_cost_usd("NVIDIA A10", 10.0, cpu_cores=3.0, memory_gib=12.0) == 0.00372

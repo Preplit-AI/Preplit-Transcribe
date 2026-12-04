@@ -355,7 +355,7 @@ async def _execute_pipeline_from_saved_file(
 
         t_modal_start = t_r2_done
         _stage(
-            "Transcribing on Modal GPU (Whisper large-v3-turbo)...",
+            "Transcribing on Modal GPU (Qwen3-ASR-1.7B)...",
             audio_stats=processed.stats,
         )
         transcribe_succeeded = False
@@ -413,7 +413,7 @@ async def _execute_pipeline_from_saved_file(
 
     warnings: list[str] = []
     if not full_text:
-        warnings.append("No transcribable speech words returned by Whisper.")
+        warnings.append("No transcribable speech words returned by transcriber.")
     summary = None
     translated_text: str | None = None
 

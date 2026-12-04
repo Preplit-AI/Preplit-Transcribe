@@ -1,6 +1,5 @@
 from collections import Counter
 import ipaddress
-import math
 import os
 import re
 import socket
@@ -23,9 +22,7 @@ MAX_AUDIO_SECONDS = 14400
 MAX_AUDIO_SAMPLES = MAX_AUDIO_SECONDS * SAMPLING_RATE
 CHUNK_SECONDS = 30
 CHUNK_SAMPLES = CHUNK_SECONDS * SAMPLING_RATE
-MAX_ASR_CONCURRENCY = 112
-ALIGN_SPAN_CHUNKS = 4
-ALIGN_BATCH_SIZE = 10
+MAX_ASR_CONCURRENCY = 160
 _MAX_CONTEXT_CHARS = 1000
 _MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 _BLOCKED_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"}
@@ -97,21 +94,6 @@ _QWEN_LANG_TO_ISO = {
     "thai": "th",
     "turkish": "tr",
     "vietnamese": "vi",
-}
-
-_ALIGNER_SUPPORTED_LANGS = {
-    "cantonese",
-    "chinese",
-    "english",
-    "french",
-    "german",
-    "italian",
-    "japanese",
-    "korean",
-    "mandarin",
-    "portuguese",
-    "russian",
-    "spanish",
 }
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.?!…])\s+|(?<=[。？！])")
@@ -229,38 +211,6 @@ def _to_iso_lang(qwen_lang: object) -> str | None:
     return _QWEN_LANG_TO_ISO.get(cleaned.lower(), cleaned[:16])
 
 
-def _extract_align_items(raw_ts: object) -> list:
-    if raw_ts is None:
-        return []
-    if hasattr(raw_ts, "items") and not callable(raw_ts.items):
-        raw_ts = raw_ts.items
-    if not isinstance(raw_ts, (list, tuple)):
-        return []
-    out = []
-    for elem in raw_ts:
-        if hasattr(elem, "start_time") and hasattr(elem, "end_time"):
-            out.append(elem)
-        elif hasattr(elem, "items"):
-            out.extend(elem.items)
-        elif isinstance(elem, (list, tuple)):
-            out.extend(elem)
-    return out
-
-
-def _snap_whitespace_cut(text: str, left_bound: int, gap_start: int, gap_end: int, right_bound: int) -> int:
-    # keep ForcedAligner morphemes/words whole instead of splitting mid-word
-    between = text.find(" ", gap_start, min(len(text), gap_end + 1))
-    if between != -1:
-        return between
-    backward = text.rfind(" ", left_bound, gap_start + 1)
-    if backward != -1 and backward > left_bound:
-        return backward
-    forward = text.find(" ", gap_end, right_bound)
-    if forward != -1:
-        return forward
-    return gap_end
-
-
 def _split_sentence_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     start = 0
@@ -274,80 +224,32 @@ def _split_sentence_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _project_aligned_segments(
-    chunk_text: str,
-    items: list,
-    chunk_offset: float,
-    chunk_end: float,
-) -> list[dict]:
+def _segment_chunk_text(chunk_text: str, chunk_start: float, chunk_end: float) -> list[dict]:
     clean_text = chunk_text.strip()
     if not clean_text:
         return []
-    if not items:
-        return [{"start": round(chunk_offset, 3), "end": round(chunk_end, 3), "text": clean_text}]
 
-    lower_text = clean_text.lower()
-    anchors: list[tuple[int, int, float, float]] = []
-    cursor = 0
-    for item in items:
-        tok = str(getattr(item, "text", "") or "").strip()
-        if not tok:
-            continue
-        raw_s = float(item.start_time)
-        raw_e = float(item.end_time)
-        if not (math.isfinite(raw_s) and math.isfinite(raw_e)):
-            continue
-        t_start = max(chunk_offset, min(chunk_end, chunk_offset + raw_s))
-        t_end = max(t_start, min(chunk_end, chunk_offset + raw_e))
-        pos = lower_text.find(tok.lower(), cursor, min(len(clean_text), cursor + 80))
-        if pos != -1:
-            anchors.append((pos, pos + len(tok), t_start, t_end))
-            cursor = pos + len(tok)
+    pieces = [clean_text[s:e].strip() for s, e in _split_sentence_spans(clean_text)]
+    pieces = [p for p in pieces if p]
+    if len(pieces) <= 1:
+        return [{"start": round(chunk_start, 3), "end": round(chunk_end, 3), "text": clean_text}]
 
-    if not anchors:
-        return [{"start": round(chunk_offset, 3), "end": round(chunk_end, 3), "text": clean_text}]
-
-    # split at sentence boundaries first, then break long spans or >=0.75s pauses at word boundaries
-    sub_slices: list[tuple[int, int]] = []
-    for s_start, s_end in _split_sentence_spans(clean_text):
-        span_anchors = [a for a in anchors if a[1] > s_start and a[0] < s_end]
-        if len(span_anchors) < 2:
-            sub_slices.append((s_start, s_end))
-            continue
-
-        cur_slice_start = s_start
-        cur_t_start = span_anchors[0][2]
-        prev_anchor = span_anchors[0]
-        for nxt in span_anchors[1:]:
-            gap = nxt[2] - prev_anchor[3]
-            elapsed = nxt[3] - cur_t_start
-            if gap >= 0.75 or elapsed >= 12.0:
-                cut = _snap_whitespace_cut(clean_text, cur_slice_start, prev_anchor[1], nxt[0], s_end)
-                if cur_slice_start < cut < s_end:
-                    sub_slices.append((cur_slice_start, cut))
-                    while cut < s_end and clean_text[cut].isspace():
-                        cut += 1
-                    cur_slice_start = cut
-                    cur_t_start = nxt[2]
-            prev_anchor = nxt
-        if cur_slice_start < s_end:
-            sub_slices.append((cur_slice_start, s_end))
+    # distribute sentence timestamps proportionally across the 30s chunk by non-whitespace length
+    weights = [max(1, sum(1 for ch in p if not ch.isspace())) for p in pieces]
+    total_weight = sum(weights)
+    span_dur = max(0.0, chunk_end - chunk_start)
 
     segments: list[dict] = []
-    prev_seg_end = chunk_offset
-    for sl_start, sl_end in sub_slices:
-        piece = clean_text[sl_start:sl_end].strip()
-        if not piece:
-            continue
-        overlapping = [a for a in anchors if a[1] > sl_start and a[0] < sl_end]
-        if overlapping:
-            seg_start = max(prev_seg_end, overlapping[0][2])
-            seg_end = max(seg_start, min(chunk_end, overlapping[-1][3]))
+    cum_weight = 0
+    prev_end = chunk_start
+    for idx, (piece, w) in enumerate(zip(pieces, weights)):
+        seg_start = prev_end
+        if idx + 1 == len(pieces):
+            seg_end = max(seg_start, chunk_end)
         else:
-            later = next((a[2] for a in anchors if a[0] >= sl_end), chunk_end)
-            seg_start = prev_seg_end
-            seg_end = max(seg_start, min(chunk_end, later))
-        prev_seg_end = seg_end
+            cum_weight += w
+            seg_end = max(seg_start, min(chunk_end, chunk_start + span_dur * (cum_weight / total_weight)))
+        prev_end = seg_end
         segments.append(
             {
                 "start": round(seg_start, 3),
@@ -355,65 +257,27 @@ def _project_aligned_segments(
                 "text": piece,
             }
         )
-
-    if not segments:
-        return [{"start": round(chunk_offset, 3), "end": round(chunk_end, 3), "text": clean_text}]
     return segments
 
 
-def _build_align_spans(
-    chunks: list[tuple[int, int, float, float]],
-    asr_results: list,
-    forced_language: str | None,
-    *,
-    max_span_chunks: int = ALIGN_SPAN_CHUNKS,
-) -> list[dict]:
-    spans: list[dict] = []
-    cur: dict | None = None
-
-    for (start_sample, end_sample, c_start, c_end), res in zip(chunks, asr_results):
-        text = str(getattr(res, "text", "") or "").strip()
-        if not text:
-            if cur is not None:
-                spans.append(cur)
-                cur = None
+def _read_container_memory_gib(min_gib: float = 8.0, max_gib: float = 32.0) -> float:
+    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                used_bytes = int(f.read().strip())
+            if used_bytes > 0:
+                return round(max(min_gib, min(max_gib, used_bytes / (1024.0 ** 3))), 2)
+        except (OSError, ValueError):
             continue
-
-        align_lang = forced_language or _normalize_language(getattr(res, "language", None))
-        can_align = bool(align_lang and align_lang.lower() in _ALIGNER_SUPPORTED_LANGS)
-
-        if (
-            can_align
-            and cur is not None
-            and cur["align_lang"] == align_lang
-            and len(cur["chunks"]) < max_span_chunks
-            and cur["end_sample"] == start_sample
-        ):
-            cur["end_sample"] = end_sample
-            cur["end_sec"] = c_end
-            cur["texts"].append(text)
-            cur["chunks"].append((c_start, c_end, text))
-            continue
-
-        if cur is not None:
-            spans.append(cur)
-
-        cur = {
-            "start_sample": start_sample,
-            "end_sample": end_sample,
-            "start_sec": c_start,
-            "end_sec": c_end,
-            "align_lang": align_lang if can_align else None,
-            "texts": [text],
-            "chunks": [(c_start, c_end, text)],
-        }
-        if not can_align:
-            spans.append(cur)
-            cur = None
-
-    if cur is not None:
-        spans.append(cur)
-    return spans
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    kib = int(line.split()[1])
+                    return round(max(min_gib, min(max_gib, kib / (1024.0 ** 2))), 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 10.0
 
 
 @app.cls(
@@ -433,8 +297,10 @@ class QwenASRTranscriber:
     def load_model(self):
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         os.environ["HF_HUB_OFFLINE"] = "1"
-        # disable NCCL TCPStore heartbeat monitor so restored GPU snapshots don't log Broken pipe against dead snapshot sockets
+        # disable NCCL heartbeat & timeout-dump monitors so restored snapshots don't poll dead TCPStore sockets
         os.environ["TORCH_NCCL_ENABLE_MONITORING"] = "0"
+        os.environ["TORCH_NCCL_DUMP_ON_TIMEOUT"] = "0"
+        os.environ["TORCH_NCCL_TRACE_BUFFER_SIZE"] = "0"
 
         import gc
         import numpy as np
@@ -445,23 +311,18 @@ class QwenASRTranscriber:
         self.gpu_name = "unknown"
         self._vllm_sleeping = False
 
-        # compile + capture CUDA graphs once inside the GPU snapshot; 0.64 VRAM fits 112 slots and leaves room for ForcedAligner
+        # compile + capture CUDA graphs once inside the GPU snapshot
         self.model = Qwen3ASRModel.LLM(
             model=ASR_MODEL_DIR,
-            gpu_memory_utilization=0.64,
+            gpu_memory_utilization=0.85,
             max_model_len=4096,
             max_num_seqs=MAX_ASR_CONCURRENCY,
             max_inference_batch_size=-1,
             max_new_tokens=2048,
             enable_sleep_mode=True,
-            forced_aligner=ALIGNER_MODEL_DIR,
-            forced_aligner_kwargs={
-                "dtype": torch.bfloat16,
-                "device_map": "cuda:0",
-            },
         )
 
-        # warm up both ASR and ForcedAligner (including soynlp Korean tokenizer) before freezing snapshot
+        # warm up ASR kernels before freezing snapshot
         dummy = np.zeros(SAMPLING_RATE // 2, dtype=np.float32)
         try:
             self.model.transcribe(
@@ -471,16 +332,6 @@ class QwenASRTranscriber:
             )
         except Exception as exc:
             print(f"[qwen-asr] ASR warmup skipped: {exc}")
-        forced_aligner = getattr(self.model, "forced_aligner", None)
-        if forced_aligner is not None:
-            try:
-                forced_aligner.align(
-                    audio=(dummy, SAMPLING_RATE),
-                    text="테스트",
-                    language="Korean",
-                )
-            except Exception as exc:
-                print(f"[qwen-asr] ForcedAligner warmup skipped: {exc}")
 
         # sleep vLLM before snapshotting to drop empty KV cache and shrink snapshot restore size
         vllm_engine = getattr(self.model, "model", None)
@@ -615,13 +466,6 @@ class QwenASRTranscriber:
             or payload.get("course_keywords")
             or ""
         ).strip()[:_MAX_CONTEXT_CHARS]
-        raw_align_bs = payload.get("align_batch_size")
-        align_batch_size = ALIGN_BATCH_SIZE
-        if raw_align_bs is not None and not isinstance(raw_align_bs, bool):
-            try:
-                align_batch_size = max(1, min(ALIGN_BATCH_SIZE, int(raw_align_bs)))
-            except (TypeError, ValueError):
-                align_batch_size = ALIGN_BATCH_SIZE
 
         raw_suffix = os.path.splitext(parsed.path)[1].lower()
         suffix = raw_suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_suffix) else ".audio"
@@ -630,6 +474,7 @@ class QwenASRTranscriber:
 
         try:
             t_dl = time.perf_counter()
+            times_start = os.times()
             opener = urllib.request.build_opener(_SafeRedirectHandler)
             req = urllib.request.Request(
                 audio_url,
@@ -658,10 +503,11 @@ class QwenASRTranscriber:
             if total_samples < 2:
                 return {
                     "gpu": self.gpu_name,
+                    "cpu_cores": 2.0,
+                    "memory_gib": _read_container_memory_gib(),
                     "download_seconds": download_seconds,
                     "decode_seconds": decode_seconds,
                     "asr_seconds": 0.0,
-                    "align_seconds": 0.0,
                     "inference_seconds": decode_seconds,
                     "language": _to_iso_lang(language) or "ko",
                     "language_probability": None,
@@ -676,7 +522,6 @@ class QwenASRTranscriber:
                     break
                 chunks.append((start_sample, end_sample, start_sample / SAMPLING_RATE, end_sample / SAMPLING_RATE))
 
-            want_align = (language is None) or (language.lower() in _ALIGNER_SUPPORTED_LANGS)
             all_audios = [(audio[s:e], SAMPLING_RATE) for s, e, _, _ in chunks]
             all_langs = [language] * len(chunks) if language is not None else None
             all_ctx = [context] * len(chunks) if context else ""
@@ -686,7 +531,7 @@ class QwenASRTranscriber:
                     self.model.model.wake_up()
                     self._vllm_sleeping = False
 
-                # pass all chunks together so vLLM's continuous batcher fills all 112 slots without bubbles
+                # pass all chunks together so vLLM's continuous batcher saturates slots without bubbles
                 t_asr = time.perf_counter()
                 asr_results = self.model.transcribe(
                     audio=all_audios,
@@ -696,57 +541,16 @@ class QwenASRTranscriber:
                 )
                 asr_seconds = round(time.perf_counter() - t_asr, 2)
 
-                spans = _build_align_spans(chunks, asr_results, language)
-                align_by_span: dict[int, list] = {}
-                t_align = time.perf_counter()
-                forced_aligner = getattr(self.model, "forced_aligner", None)
-                if want_align and forced_aligner is not None:
-                    to_align = [
-                        (span_idx, span)
-                        for span_idx, span in enumerate(spans)
-                        if span["align_lang"] is not None
-                    ]
-                    for start in range(0, len(to_align), align_batch_size):
-                        batch = to_align[start : start + align_batch_size]
-                        try:
-                            aligned_batch = forced_aligner.align(
-                                audio=[(audio[sp["start_sample"] : sp["end_sample"]], SAMPLING_RATE) for _, sp in batch],
-                                text=[" ".join(sp["texts"]) for _, sp in batch],
-                                language=[sp["align_lang"] for _, sp in batch],
-                            )
-                            for (span_idx, _), aligned_res in zip(batch, aligned_batch):
-                                align_by_span[span_idx] = _extract_align_items(aligned_res)
-                        except Exception as exc:
-                            print(f"[qwen-asr] alignment batch skipped ({len(batch)} spans): {exc}")
-                            try:
-                                import torch
-
-                                torch.cuda.empty_cache()
-                            except Exception:
-                                pass
-                align_seconds = round(time.perf_counter() - t_align, 2)
-
             lang_votes: Counter[str] = Counter()
-            for res in asr_results:
+            segments: list[dict] = []
+            for (_, _, c_start, c_end), res in zip(chunks, asr_results):
                 detected = _to_iso_lang(getattr(res, "language", None))
                 if detected:
                     lang_votes[detected] += 1
 
-            segments: list[dict] = []
-            for span_idx, span in enumerate(spans):
-                items = align_by_span.get(span_idx, [])
-                if items:
-                    segments.extend(
-                        _project_aligned_segments(
-                            " ".join(span["texts"]),
-                            items,
-                            span["start_sec"],
-                            span["end_sec"],
-                        )
-                    )
-                else:
-                    for c_start, c_end, c_text in span["chunks"]:
-                        segments.append({"start": round(c_start, 3), "end": round(c_end, 3), "text": c_text})
+                chunk_text = str(getattr(res, "text", "") or "").strip()
+                if chunk_text:
+                    segments.extend(_segment_chunk_text(chunk_text, c_start, c_end))
 
             detected_iso = (
                 lang_votes.most_common(1)[0][0]
@@ -754,19 +558,30 @@ class QwenASRTranscriber:
                 else (_to_iso_lang(language) or "ko")
             )
             inference_seconds = round(time.perf_counter() - t0, 2)
+            wall_sec = max(0.1, time.perf_counter() - t_dl)
+            times_end = os.times()
+            cpu_used = (
+                (times_end.user - times_start.user)
+                + (times_end.system - times_start.system)
+                + (times_end.children_user - times_start.children_user)
+                + (times_end.children_system - times_start.children_system)
+            )
+            cpu_cores = round(max(2.0, min(4.0, cpu_used / wall_sec)), 2)
+            memory_gib = _read_container_memory_gib()
             print(
-                f"[qwen-asr] gpu={self.gpu_name} chunks={len(chunks)} spans={len(spans)} "
+                f"[qwen-asr] gpu={self.gpu_name} chunks={len(chunks)} "
                 f"dl={download_seconds:.2f}s dec={decode_seconds:.2f}s "
-                f"asr={asr_seconds:.2f}s align={align_seconds:.2f}s "
-                f"total={inference_seconds:.2f}s"
+                f"asr={asr_seconds:.2f}s total={inference_seconds:.2f}s "
+                f"cpu={cpu_cores:.2f} mem={memory_gib:.2f}GiB"
             )
 
             return {
                 "gpu": self.gpu_name,
+                "cpu_cores": cpu_cores,
+                "memory_gib": memory_gib,
                 "download_seconds": download_seconds,
                 "decode_seconds": decode_seconds,
                 "asr_seconds": asr_seconds,
-                "align_seconds": align_seconds,
                 "inference_seconds": inference_seconds,
                 "language": detected_iso,
                 "language_probability": None,
