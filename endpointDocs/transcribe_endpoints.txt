@@ -27,12 +27,12 @@ POST /api/transcribe/jobs   [RECOMMENDED FOR PRODUCTION]
   - Content-Type: multipart/form-data
   - Form Fields:
       file                 (required, file)  Audio/media file (.mp3, .wav, .m4a, .webm, .ogg, .flac, .aac, .mp4)
-                                             Default limits: MAX_UPLOAD_MB=200, MAX_AUDIO_DURATION_SECONDS=10800 (3h)
+                                             Default limits: MAX_UPLOAD_MB=200, MAX_AUDIO_DURATION_SECONDS=10800 (3h default; configurable up to 14400s / 4h)
       summary_language     (optional, str)   Default: "English". Regex: ^[A-Za-z][A-Za-z0-9 ()\-/]{1,40}$
       output_language      (optional, str)   Alias for summary_language (takes precedence if non-empty)
       translate_transcript (optional, bool)  Default: false. Also translate full transcript into summary_language.
       skip_summary         (optional, bool)  Default: false. Skip OpenRouter DeepSeek summary (transcript only).
-      course_keywords      (optional, str)   Max 300 chars. Domain terms for Whisper prompt & DeepSeek terminology.
+      course_keywords      (optional, str)   Max 300 chars. Domain terms for Qwen3-ASR context & DeepSeek terminology.
       language_mode        (optional, str)   Default: "auto", or ISO tag matching ^[a-z]{2}(-[A-Za-z]{2})?$ (e.g. "ko", "en")
   - 202 Accepted:
       {"job_id": "<urlsafe_token>", "status": "queued", "stage": "Queued for audio processing..."}
@@ -71,7 +71,7 @@ POST /api/transcribe   [SYNCHRONOUS - SHORT CLIPS ONLY]
   - Auth & Form Fields: Identical to POST /api/transcribe/jobs.
   - 200 OK: Returns TranscribeResponse directly.
   - Errors: 400, 401, 413, 422, 500 (audio tool error), 502 (R2/Modal failure), 503 (R2/Modal unconfigured or 401/403).
-  - Warning: Long lectures (~50s-120s+) may hit HTTP client/proxy read timeouts; prefer /api/transcribe/jobs.
+  - Warning: Long lectures (~30s-90s+) may hit HTTP client/proxy read timeouts; prefer /api/transcribe/jobs.
 
 --------------------------------------------------------------------------------
 2. RESPONSE SCHEMAS (JSON)
@@ -111,7 +111,7 @@ LectureSummary:
 TranscribeResponse:
   {
     "detected_language": str | null,          // e.g. "ko", "en"
-    "language_probability": float | null,     // 0.0 - 1.0
+    "language_probability": float | null,     // 0.0 - 1.0 (null for Qwen3-ASR)
     "summary_language": str,
     "no_speech_detected": bool,               // If true: full_text="", segments=[], summary=null, provider="vad:no-speech"
     "full_text": str,
@@ -124,7 +124,7 @@ TranscribeResponse:
     "provider": str,                          // e.g. "modal:lecture-transcriber" or "vad:no-speech"
     "modal_gpu": str | null,                  // e.g. "NVIDIA A10", "NVIDIA L4"
     "modal_processing_seconds": float | null,
-    "estimated_modal_cost_usd": float | null,
+    "estimated_modal_cost_usd": float | null, // Includes GPU + CPU + RAM compute
     "warnings": [str, ...]
   }
 
@@ -143,8 +143,8 @@ TranscribeResponse:
    result.segments=[], result.summary=null, result.provider="vad:no-speech".
 
 3. Zero Data Retention & Ephemeral Audio:
-   - Uploaded audio is decoded, silence-trimmed, and deleted from local /tmp and
-     Cloudflare R2 immediately after Modal returns (and before OpenRouter runs).
+   - Uploaded audio is decoded, silence-trimmed, deleted from local /tmp right after Modal returns,
+     and deleted from Cloudflare R2 concurrently while OpenRouter runs (awaited before completion).
    - OpenRouter calls enforce provider.zdr=true and provider.data_collection="deny".
    - API-key requests are never stored in Test UI history.
 
@@ -153,21 +153,20 @@ TranscribeResponse:
    handle retry/error UX in the calling backend.
 
 5. Timestamp Accuracy:
-   Silence is stripped locally before Whisper runs, and all returned segment
+   Silence is stripped locally before Qwen3-ASR runs, and all returned segment
    `start` / `end` values are automatically mapped back to the original audio timeline.
 
 6. Time & Cost Estimates (per 1 hour of audio):
-   - Total cost: ~$0.01-$0.03 USD per 1 hour of audio (typically ~$0.02/hr;
-     usually around 2 cents, rarely hits 3 cents, and occasionally dips to
-     1 cent when more silence is trimmed). Includes Modal GPU (~$0.01-$0.02)
-     + OpenRouter DeepSeek (~$0.004-$0.006); ephemeral R2 fits free tier.
+   - Total cost: ~$0.01 USD per 1 hour of audio ($0.008-$0.013 typical range).
+     Includes Modal compute (GPU + 2 CPU + 8-10 GiB RAM, ~$0.004-$0.008) +
+     OpenRouter DeepSeek (~$0.004-$0.006); ephemeral R2 storage fits free tier.
    - Server processing time per 1 hour of audio:
-     * Transcript + Summary (default): ~40-55s (~45s typical: ~7s local
-       decode/VAD/ADPCM with overlapped Modal warmup, ~1.5s R2, ~25-30s Modal
-       GPU, ~5-10s OpenRouter DeepSeek).
-     * Transcript only (skip_summary=true): ~35-40s.
+     * Transcript + Summary (default): ~22-28s (~23s typical: ~6s local
+       decode/VAD/ADPCM with pre-decode Modal warmup, ~1.5-2s R2, ~11-12s Modal
+       GPU, ~2-4s OpenRouter DeepSeek).
+     * Transcript only (skip_summary=true): ~20-24s (~$0.004-$0.008).
      * Transcript + Summary + Full Translation (translate_transcript=true):
-       ~1m 25s-1m 45s.
+       ~1m 05s-1m 25s (~$0.015-$0.02).
      * No speech detected: <5s ($0 GPU/LLM cost).
    - Tip: Sending compressed client audio (e.g. 32-48 kbps Opus/M4A) minimizes
      upload transfer time before POST /api/transcribe/jobs returns 202.
