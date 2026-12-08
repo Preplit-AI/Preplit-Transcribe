@@ -223,11 +223,11 @@ async def _execute_pipeline_from_saved_file(
             warmup_info["status"] = "unconfigured"
             return
         if pre_decode:
-            rate = 4.0 if is_direct_pcm else 7.5
-            est_remaining = (orig_dur_sec / 3600.0) * rate
+            rate = 4.8 if is_direct_pcm else 8.5
+            est_remaining = 0.5 + (orig_dur_sec / 3600.0) * rate
         else:
-            est_remaining = (orig_dur_sec / 3600.0) * 4.3
-        # time warmup so GPU snapshot restore (~6-7s) finishes right as R2 upload ends
+            est_remaining = 0.5 + (orig_dur_sec / 3600.0) * 5.0
+        # time warmup so GPU snapshot restore (~6.8-7s) finishes just before R2 upload ends
         delay_sec = round(max(0.0, est_remaining - 7.0), 2)
         warmup_scheduled = True
         warmup_info["delay"] = delay_sec
