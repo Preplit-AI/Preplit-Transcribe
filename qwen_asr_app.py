@@ -1,15 +1,15 @@
 from collections import Counter
+import http.client
 import ipaddress
 import os
 import re
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
-import wave
 import modal
 
 ASR_MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
@@ -25,6 +25,12 @@ CHUNK_SAMPLES = CHUNK_SECONDS * SAMPLING_RATE
 MAX_ASR_CONCURRENCY = 160
 _MAX_CONTEXT_CHARS = 1000
 _MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_DOWNLOAD_CONNECT_TIMEOUT = 4.5
+_DOWNLOAD_TTFB_TIMEOUT = 5.0
+_DOWNLOAD_READ_TIMEOUT = 12.0
+_DOWNLOAD_MAX_RETRIES = 2
+_DOWNLOAD_MAX_REDIRECTS = 5
+_RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 _BLOCKED_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"}
 
 _ISO_TO_QWEN_LANG = {
@@ -157,7 +163,11 @@ def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     )
 
 
-def _validate_remote_url(url: str, *, resolve_dns: bool = False) -> urllib.parse.SplitResult:
+def _resolve_and_validate_url(
+    url: str,
+    *,
+    resolve_dns: bool = False,
+) -> tuple[urllib.parse.SplitResult, list[tuple]]:
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").strip().lower()
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not host:
@@ -165,6 +175,7 @@ def _validate_remote_url(url: str, *, resolve_dns: bool = False) -> urllib.parse
     if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError("audio_url points to a disallowed local host")
 
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     clean_host = host.split("%", 1)[0]
     try:
         ip = ipaddress.ip_address(clean_host)
@@ -174,32 +185,267 @@ def _validate_remote_url(url: str, *, resolve_dns: bool = False) -> urllib.parse
     if ip is not None:
         if _is_disallowed_ip(ip):
             raise ValueError("audio_url points to a disallowed IP address")
-        return parsed
+        if not resolve_dns:
+            return parsed, []
+        af = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        sa = (clean_host, port, 0, 0) if af == socket.AF_INET6 else (clean_host, port)
+        return parsed, [(af, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sa)]
 
-    if resolve_dns:
+    if not resolve_dns:
+        return parsed, []
+
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve audio_url host: {host}") from exc
+
+    ipv4_addrs: list[tuple] = []
+    ipv6_addrs: list[tuple] = []
+    seen_ips: set[tuple[int, str]] = set()
+    for info in infos:
+        af, socktype, proto, canonname, sa = info
+        addr = sa[0].split("%", 1)[0]
         try:
-            infos = socket.getaddrinfo(host, None)
-        except socket.gaierror as exc:
-            raise ValueError(f"Could not resolve audio_url host: {host}") from exc
-        for info in infos:
-            addr = info[4][0].split("%", 1)[0]
-            try:
-                resolved_ip = ipaddress.ip_address(addr)
-            except ValueError:
-                continue
-            if _is_disallowed_ip(resolved_ip):
-                raise ValueError("audio_url resolved to a disallowed IP address")
+            resolved_ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError("audio_url resolved to a disallowed IP address")
+        key = (af, addr)
+        if key in seen_ips:
+            continue
+        seen_ips.add(key)
+        entry = (af, socktype, proto, canonname, sa)
+        if resolved_ip.version == 4:
+            ipv4_addrs.append(entry)
+        else:
+            ipv6_addrs.append(entry)
 
-    return parsed
+    # try IPv4 addresses first so blackholed IPv6 routes don't trigger 30s connect stalls
+    addrs = ipv4_addrs + ipv6_addrs
+    if not addrs:
+        raise ValueError(f"Could not resolve audio_url host: {host}")
+    return parsed, addrs
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    max_redirections = 5
+def _validate_remote_url(url: str, *, resolve_dns: bool = False) -> urllib.parse.SplitResult:
+    return _resolve_and_validate_url(url, resolve_dns=resolve_dns)[0]
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        target = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_remote_url(target, resolve_dns=True)
-        return super().redirect_request(req, fp, code, msg, headers, target)
+
+def _rotate_addrs_ipv4_first(addrs: list[tuple], attempt_idx: int) -> list[tuple]:
+    if len(addrs) <= 1 or attempt_idx <= 0:
+        return list(addrs)
+    v4 = [a for a in addrs if a[0] == socket.AF_INET]
+    v6 = [a for a in addrs if a[0] != socket.AF_INET]
+    if len(v4) > 1:
+        shift4 = attempt_idx % len(v4)
+        v4 = v4[shift4:] + v4[:shift4]
+    if len(v6) > 1:
+        shift6 = attempt_idx % len(v6)
+        v6 = v6[shift6:] + v6[:shift6]
+    return v4 + v6
+
+
+def _connect_pinned_addrs(addrs: list[tuple], timeout: float) -> socket.socket:
+    deadline = time.monotonic() + float(timeout)
+    last_exc: Exception | None = None
+    n = len(addrs)
+    for idx, (af, socktype, proto, _canon, sa) in enumerate(addrs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        per_addr_timeout = remaining if idx == n - 1 else min(remaining, max(1.5, float(timeout) / 2.0))
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(per_addr_timeout)
+            sock.connect(sa)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        except OSError as exc:
+            last_exc = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_exc is not None:
+        raise last_exc
+    raise TimeoutError(f"TCP connect timed out after {float(timeout):.1f}s")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        timeout: float = _DOWNLOAD_CONNECT_TIMEOUT,
+        pinned_addrs: list[tuple] = (),
+    ):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_addrs = list(pinned_addrs)
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_addrs(self._pinned_addrs, self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        timeout: float = _DOWNLOAD_CONNECT_TIMEOUT,
+        context: ssl.SSLContext | None = None,
+        pinned_addrs: list[tuple] = (),
+    ):
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._pinned_addrs = list(pinned_addrs)
+
+    def connect(self) -> None:
+        deadline = time.monotonic() + float(self.timeout)
+        raw_sock = _connect_pinned_addrs(self._pinned_addrs, float(self.timeout))
+        raw_sock.settimeout(max(0.5, deadline - time.monotonic()))
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+class _RetryableDownloadError(RuntimeError):
+    pass
+
+
+def _download_audio_file(
+    audio_url: str,
+    tmp_path: str,
+    *,
+    connect_timeout: float = _DOWNLOAD_CONNECT_TIMEOUT,
+    ttfb_timeout: float = _DOWNLOAD_TTFB_TIMEOUT,
+    read_timeout: float = _DOWNLOAD_READ_TIMEOUT,
+    max_retries: int = _DOWNLOAD_MAX_RETRIES,
+) -> tuple[int, float, float, float, int]:
+    t_dl = time.perf_counter()
+    initial_parsed, initial_addrs = _resolve_and_validate_url(audio_url, resolve_dns=True)
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max_retries + 2):
+        conn = None
+        try:
+            if attempt > 1 and len(initial_addrs) == 1:
+                cur_parsed, cur_addrs = _resolve_and_validate_url(audio_url, resolve_dns=True)
+            else:
+                cur_parsed = initial_parsed
+                cur_addrs = _rotate_addrs_ipv4_first(initial_addrs, attempt - 1)
+            cur_url = audio_url
+
+            for hop in range(_DOWNLOAD_MAX_REDIRECTS + 1):
+                host = cur_parsed.hostname or ""
+                port = cur_parsed.port or (443 if cur_parsed.scheme == "https" else 80)
+                target = (cur_parsed.path or "/") + (f"?{cur_parsed.query}" if cur_parsed.query else "")
+
+                if cur_parsed.scheme == "https":
+                    conn = _PinnedHTTPSConnection(
+                        host,
+                        port=port,
+                        timeout=connect_timeout,
+                        pinned_addrs=cur_addrs,
+                    )
+                else:
+                    conn = _PinnedHTTPConnection(
+                        host,
+                        port=port,
+                        timeout=connect_timeout,
+                        pinned_addrs=cur_addrs,
+                    )
+
+                t_req = time.perf_counter()
+                conn.connect()
+                if conn.sock is not None:
+                    conn.sock.settimeout(ttfb_timeout)
+                conn.request(
+                    "GET",
+                    target,
+                    headers={
+                        "User-Agent": "Modal-QwenASR-Worker/1.0",
+                        "Accept-Encoding": "identity",
+                        "Connection": "close",
+                    },
+                )
+                resp = conn.getresponse()
+                ttfb_sec = time.perf_counter() - t_req
+
+                if resp.status in (301, 302, 303, 307, 308):
+                    location = resp.getheader("Location")
+                    resp.read()
+                    conn.close()
+                    conn = None
+                    if not location or hop >= _DOWNLOAD_MAX_REDIRECTS:
+                        raise RuntimeError(
+                            f"Invalid or excessive redirects during audio download (HTTP {resp.status})"
+                        )
+                    next_url = urllib.parse.urljoin(cur_url, location)
+                    if next_url != cur_url:
+                        cur_parsed, cur_addrs = _resolve_and_validate_url(next_url, resolve_dns=True)
+                        cur_url = next_url
+                    continue
+
+                if resp.status in _RETRYABLE_HTTP_STATUSES:
+                    raise _RetryableDownloadError(f"Transient HTTP {resp.status} downloading audio")
+                if resp.status < 200 or resp.status >= 300:
+                    raise RuntimeError(f"Audio download failed with HTTP {resp.status}")
+
+                content_len_hdr = resp.getheader("Content-Length")
+                expected_len: int | None = None
+                if content_len_hdr:
+                    try:
+                        expected_len = int(content_len_hdr)
+                    except ValueError:
+                        expected_len = None
+                if expected_len is not None and expected_len > _MAX_DOWNLOAD_BYTES:
+                    raise ValueError("Downloaded audio exceeds maximum size limit.")
+
+                if conn.sock is not None:
+                    conn.sock.settimeout(read_timeout)
+                t_read = time.perf_counter()
+                total_downloaded = 0
+                with open(tmp_path, "wb") as out_file:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total_downloaded += len(chunk)
+                        if total_downloaded > _MAX_DOWNLOAD_BYTES:
+                            raise ValueError("Downloaded audio exceeds maximum size limit.")
+                        out_file.write(chunk)
+                read_sec = time.perf_counter() - t_read
+
+                if expected_len is not None and total_downloaded < expected_len:
+                    raise _RetryableDownloadError(
+                        f"Incomplete audio transfer ({total_downloaded}/{expected_len} bytes)"
+                    )
+
+                dl_total_sec = time.perf_counter() - t_dl
+                return total_downloaded, dl_total_sec, ttfb_sec, read_sec, attempt
+
+            raise RuntimeError("Too many redirects during audio download")
+        except (TimeoutError, socket.timeout, OSError, http.client.HTTPException, _RetryableDownloadError) as exc:
+            last_exc = exc
+            if attempt > max_retries:
+                raise
+            print(f"[qwen-asr] dl attempt {attempt} failed ({type(exc).__name__}), retrying...")
+            time.sleep(0.25 * attempt)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _to_iso_lang(qwen_lang: object) -> str | None:
@@ -457,7 +703,7 @@ class QwenASRTranscriber:
             return {"ok": True, "warmed": True, "gpu": self.gpu_name}
 
         audio_url = str(payload.get("audio_url") or "")
-        parsed = _validate_remote_url(audio_url, resolve_dns=True)
+        parsed = _validate_remote_url(audio_url, resolve_dns=False)
 
         language = _normalize_language(payload.get("language") or payload.get("language_mode"))
         context = str(
@@ -475,23 +721,10 @@ class QwenASRTranscriber:
         try:
             t_dl = time.perf_counter()
             times_start = os.times()
-            opener = urllib.request.build_opener(_SafeRedirectHandler)
-            req = urllib.request.Request(
-                audio_url,
-                headers={"User-Agent": "Modal-QwenASR-Worker/1.0"},
+            total_downloaded, dl_total_sec, dl_ttfb_sec, dl_read_sec, dl_attempts = (
+                _download_audio_file(audio_url, tmp_path)
             )
-            total_downloaded = 0
-            with opener.open(req, timeout=60) as resp, open(tmp_path, "wb") as out_file:
-                _validate_remote_url(resp.geturl(), resolve_dns=True)
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total_downloaded += len(chunk)
-                    if total_downloaded > _MAX_DOWNLOAD_BYTES:
-                        raise ValueError("Downloaded audio exceeds maximum size limit.")
-                    out_file.write(chunk)
-            download_seconds = round(time.perf_counter() - t_dl, 2)
+            download_seconds = round(dl_total_sec, 2)
 
             t0 = time.perf_counter()
             audio = self._decode_to_float32_16k(tmp_path, suffix)
@@ -568,10 +801,12 @@ class QwenASRTranscriber:
             )
             cpu_cores = round(max(2.0, min(4.0, cpu_used / wall_sec)), 2)
             memory_gib = _read_container_memory_gib()
+            dl_mb = total_downloaded / (1024 * 1024)
+            tries_part = f",tries={dl_attempts}" if dl_attempts > 1 else ""
             print(
                 f"[qwen-asr] gpu={self.gpu_name} chunks={len(chunks)} "
-                f"dl={download_seconds:.2f}s dec={decode_seconds:.2f}s "
-                f"asr={asr_seconds:.2f}s total={inference_seconds:.2f}s "
+                f"dl={download_seconds:.2f}s(ttfb={dl_ttfb_sec:.2f}s,read={dl_read_sec:.2f}s,mb={dl_mb:.1f}{tries_part}) "
+                f"dec={decode_seconds:.2f}s asr={asr_seconds:.2f}s total={inference_seconds:.2f}s "
                 f"cpu={cpu_cores:.2f} mem={memory_gib:.2f}GiB"
             )
 

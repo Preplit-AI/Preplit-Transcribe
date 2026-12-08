@@ -431,7 +431,7 @@ def test_ffmpeg_audio_filters_pre_and_post_vad(tmp_path: Path, monkeypatch) -> N
     assert f"-af {PRE_VAD_AUDIO_FILTER},{POST_VAD_AUDIO_FILTER}" in calls_b[0]
 
 
-def test_qwen_asr_language_sentence_segments_and_ssrf_validation(monkeypatch) -> None:
+def _load_qwen_app(monkeypatch):
     class _FakeImage:
         def apt_install(self, *args, **kwargs):
             return self
@@ -461,7 +461,11 @@ def test_qwen_asr_language_sentence_segments_and_ssrf_validation(monkeypatch) ->
     fake_modal.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
     sys.modules.pop("qwen_asr_app", None)
-    qwen_app = importlib.import_module("qwen_asr_app")
+    return importlib.import_module("qwen_asr_app")
+
+
+def test_qwen_asr_language_sentence_segments_and_ssrf_validation(monkeypatch) -> None:
+    qwen_app = _load_qwen_app(monkeypatch)
 
     assert qwen_app._normalize_language("ko") == "Korean"
     assert qwen_app._normalize_language("Korean") == "Korean"
@@ -496,6 +500,136 @@ def test_qwen_asr_language_sentence_segments_and_ssrf_validation(monkeypatch) ->
     ):
         with pytest.raises(ValueError):
             qwen_app._validate_remote_url(bad_url)
+
+
+def test_qwen_asr_download_hardening(tmp_path: Path, monkeypatch) -> None:
+    import socket
+
+    qwen_app = _load_qwen_app(monkeypatch)
+    monkeypatch.setattr(qwen_app.time, "sleep", lambda _s: None)
+
+    dns_calls = 0
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        nonlocal dns_calls
+        dns_calls += 1
+        if host == "evil.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.5", 443))]
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2606:4700::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("104.16.0.2", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("104.16.0.2", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("104.16.0.1", 443)),
+        ]
+
+    monkeypatch.setattr(qwen_app.socket, "getaddrinfo", fake_getaddrinfo)
+
+    parsed, addrs = qwen_app._resolve_and_validate_url(
+        "https://acct.r2.cloudflarestorage.com/audio.wav?X-Amz-Signature=abc",
+        resolve_dns=True,
+    )
+    assert parsed.hostname == "acct.r2.cloudflarestorage.com"
+    assert [a[4][0] for a in addrs] == ["104.16.0.2", "104.16.0.1", "2606:4700::1"]
+    with pytest.raises(ValueError, match="disallowed IP"):
+        qwen_app._resolve_and_validate_url("https://evil.example.com/a.wav", resolve_dns=True)
+
+    seen_first_ips: list[str] = []
+    outcomes: list[object] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
+            self.status = status
+            self._body = body
+            self._offset = 0
+            self._headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+        def getheader(self, name: str, default: str | None = None) -> str | None:
+            return self._headers.get(name.lower(), default)
+
+        def read(self, n: int = -1) -> bytes:
+            if n < 0:
+                chunk = self._body[self._offset :]
+                self._offset = len(self._body)
+                return chunk
+            chunk = self._body[self._offset : self._offset + n]
+            self._offset += len(chunk)
+            return chunk
+
+    class _FakeHTTPSConn:
+        def __init__(self, host, port=None, *, timeout=5.0, pinned_addrs=()):
+            self.host = host
+            self.port = port
+            self.sock = None
+            self._pinned_addrs = list(pinned_addrs)
+
+        def connect(self) -> None:
+            seen_first_ips.append(self._pinned_addrs[0][4][0])
+            outcome = outcomes[0]
+            if isinstance(outcome, BaseException):
+                outcomes.pop(0)
+                raise outcome
+
+        def request(self, method: str, target: str, headers=None) -> None:
+            assert method == "GET"
+            assert "X-Amz-Signature=abc" in target
+
+        def getresponse(self):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(qwen_app, "_PinnedHTTPSConnection", _FakeHTTPSConn)
+
+    out_path = tmp_path / "dl.wav"
+    url = "https://acct.r2.cloudflarestorage.com/audio.wav?X-Amz-Signature=abc"
+
+    # 1) Single-DNS happy path
+    dns_calls = 0
+    seen_first_ips.clear()
+    outcomes[:] = [_FakeResp(200, b"RIFFpayload", {"Content-Length": "11"})]
+    size, dl_sec, ttfb_sec, read_sec, attempts = qwen_app._download_audio_file(url, str(out_path))
+    assert dns_calls == 1
+    assert size == 11
+    assert attempts == 1
+    assert dl_sec >= 0.0 and ttfb_sec >= 0.0 and read_sec >= 0.0
+    assert out_path.read_bytes() == b"RIFFpayload"
+
+    # 2) Retries TimeoutError -> 503 -> 200 while rotating IPv4 first and keeping 1 DNS lookup
+    dns_calls = 0
+    seen_first_ips.clear()
+    outcomes[:] = [
+        TimeoutError("connect stall"),
+        _FakeResp(503),
+        _FakeResp(200, b"ok-audio", {"Content-Length": "8"}),
+    ]
+    size, _, _, _, attempts = qwen_app._download_audio_file(url, str(out_path))
+    assert dns_calls == 1
+    assert size == 8
+    assert attempts == 3
+    assert seen_first_ips == ["104.16.0.2", "104.16.0.1", "104.16.0.2"]
+
+    # 3) Non-retryable 403, oversized body, and SSRF redirect fail immediately in 1 attempt
+    seen_first_ips.clear()
+    outcomes[:] = [_FakeResp(403)]
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        qwen_app._download_audio_file(url, str(out_path))
+    assert len(seen_first_ips) == 1
+
+    seen_first_ips.clear()
+    outcomes[:] = [_FakeResp(200, b"x" * 100, {"Content-Length": str(qwen_app._MAX_DOWNLOAD_BYTES + 1)})]
+    with pytest.raises(ValueError, match="maximum size limit"):
+        qwen_app._download_audio_file(url, str(out_path))
+    assert len(seen_first_ips) == 1
+
+    seen_first_ips.clear()
+    outcomes[:] = [_FakeResp(302, b"", {"Location": "http://127.0.0.1/secret.wav"})]
+    with pytest.raises(ValueError, match="disallowed"):
+        qwen_app._download_audio_file(url, str(out_path))
+    assert len(seen_first_ips) == 1
 
 
 def test_probe_audio_duration_seconds_direct_wav_and_ffprobe(tmp_path: Path, monkeypatch) -> None:

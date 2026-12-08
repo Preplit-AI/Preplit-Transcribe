@@ -1078,7 +1078,7 @@ def test_pre_decode_warmup_timing_guards_and_parallel_r2_cleanup(
             max_audio_duration_seconds=14400,
         )
 
-        # 1) 4-hour audio schedules warmup with ~23.0s delay and ignores duplicate post-decode callbacks
+        # 1) 4-hour audio schedules warmup with ~27.5s delay and ignores duplicate post-decode callbacks
         seen_warmups_1 = 0
 
         async def fake_send_warmup(_settings, _client) -> str:
@@ -1111,7 +1111,24 @@ def test_pre_decode_warmup_timing_guards_and_parallel_r2_cleanup(
         assert any("Summary generation failed" in w for w in body["warnings"])
         assert not fake_r2.objects
         assert seen_warmups_1 == 0
-        assert any("warmup=scheduled(delay=23.00s)" in m for m in logged_messages)
+        assert any("warmup=scheduled(delay=27.50s)" in m for m in logged_messages)
+
+        # 1b) ~1-hour (3874.6s) non-PCM probe schedules delay=2.65s
+        logged_messages.clear()
+        monkeypatch.setattr(main_mod, "probe_audio_duration_seconds", lambda _p: (3874.6, False))
+        with TestClient(app) as client:
+            app.state.vad = EnergyVADStub()
+            app.state.storage = fake_r2
+            app.state.orchestrator = TranscriptionOrchestrator(providers=[OkProvider()])
+            app.state.summarizer = FailingSummarizer()
+            resp_1h = client.post(
+                "/api/transcribe",
+                headers={"X-API-Key": "test-internal-key"},
+                data={"summary_language": "English", "skip_summary": "true"},
+                files={"file": ("lecture.wav", make_speech_wav_bytes(), "audio/wav")},
+            )
+        assert resp_1h.status_code == 200
+        assert any("warmup=scheduled(delay=2.65s)" in m for m in logged_messages)
 
         # 2) Over-limit probed duration (> max_audio_duration_seconds) skips warmup completely
         logged_messages.clear()
