@@ -26,23 +26,29 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 # Modal list rates ($/sec): GPU + physical CPU cores + GiB RAM
 _GPU_ONLY_RATES_PER_SEC: tuple[tuple[str, float], ...] = (
-    ("B200", 0.001736),
-    ("H200", 0.001261),
-    ("H100", 0.001097),
-    ("A100-80", 0.000694),
-    ("A100 80", 0.000694),
-    ("80GB", 0.000694),
-    ("A100", 0.000583),
-    ("L40S", 0.000542),
-    ("A10", 0.000306),
-    ("L4", 0.000222),
-    ("T4", 0.000164),
+    ("B300", 0.002497),
+    ("B200", 0.002081),
+    ("H200", 0.001386),
+    ("H100", 0.001192),
+    ("RTX PRO 6000", 0.000942),
+    ("PRO 6000", 0.000942),
+    ("A100-80", 0.000747),
+    ("A100 80", 0.000747),
+    ("80GB", 0.000747),
+    ("80 GB", 0.000747),
+    ("A100", 0.000608),
+    ("L40S", 0.000553),
+    ("A10", 0.000275),
+    ("L4", 0.000206),
+    ("T4", 0.000150),
 )
-_DEFAULT_GPU_ONLY_RATE_PER_SEC = 0.000222
+_DEFAULT_GPU_ONLY_RATE_PER_SEC = 0.000206
 _MODAL_CPU_RATE_PER_CORE_SEC = 0.0000131
 _MODAL_MEM_RATE_PER_GIB_SEC = 0.00000222
 _DEFAULT_MODAL_CPU_CORES = 2.0
 _DEFAULT_MODAL_MEM_GIB = 10.0
+# realistic-to-worst-case container lifecycle overhead: ~6s snapshot restore/warmup + ~2s idle gap + 5s scaledown tail
+_MODAL_LIFECYCLE_OVERHEAD_SECONDS = 13.0
 
 
 def _finite_float_or_none(value: Any) -> float | None:
@@ -66,7 +72,10 @@ def _estimate_modal_cost_usd(
     *,
     cpu_cores: float | None = None,
     memory_gib: float | None = None,
+    lifecycle_overhead_sec: float = _MODAL_LIFECYCLE_OVERHEAD_SECONDS,
 ) -> float:
+    if processing_sec <= 0.0:
+        return 0.0
     upper = (gpu or "").upper()
     gpu_rate = _DEFAULT_GPU_ONLY_RATE_PER_SEC
     for token, token_rate in _GPU_ONLY_RATES_PER_SEC:
@@ -76,7 +85,8 @@ def _estimate_modal_cost_usd(
     eff_cpu = _DEFAULT_MODAL_CPU_CORES if cpu_cores is None else max(0.0, cpu_cores)
     eff_mem = _DEFAULT_MODAL_MEM_GIB if memory_gib is None else max(0.0, memory_gib)
     total_rate = gpu_rate + eff_cpu * _MODAL_CPU_RATE_PER_CORE_SEC + eff_mem * _MODAL_MEM_RATE_PER_GIB_SEC
-    return round(max(0.0, processing_sec) * total_rate, 5)
+    billed_sec = processing_sec + max(0.0, lifecycle_overhead_sec)
+    return round(billed_sec * total_rate, 5)
 
 
 class TranscriptionError(Exception):

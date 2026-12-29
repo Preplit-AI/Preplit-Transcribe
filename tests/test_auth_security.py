@@ -106,6 +106,11 @@ def test_login_session_csrf_and_tampering() -> None:
     app = create_app(settings)
 
     with TestClient(app) as client:
+        unauth_sess = client.get("/api/auth/session")
+        assert unauth_sess.status_code == 200
+        assert unauth_sess.json()["authenticated"] is False
+        assert unauth_sess.json()["openrouter_model"] is None
+
         bad_login = client.post(
             "/api/auth/login",
             json={"username": "admin", "password": "wrong-password"},
@@ -117,12 +122,14 @@ def test_login_session_csrf_and_tampering() -> None:
             json={"username": "admin", "password": "super-secret-password"},
         )
         assert ok_login.status_code == 200
+        assert ok_login.json()["openrouter_model"] == settings.openrouter_model
         assert SESSION_COOKIE_NAME in client.cookies
 
         sess = client.get("/api/auth/session")
         assert sess.status_code == 200
         assert sess.headers.get("Cache-Control") == "no-store"
         assert sess.json()["authenticated"] is True
+        assert sess.json()["openrouter_model"] == settings.openrouter_model
 
         # Missing CSRF header must return 403 for cookie-authenticated mutations
         no_csrf = client.post(
