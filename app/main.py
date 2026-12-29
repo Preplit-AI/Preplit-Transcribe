@@ -92,6 +92,13 @@ CSP_POLICY = (
 )
 
 
+def _short_model_label(model_id: str) -> str:
+    cleaned = model_id.strip()
+    if not cleaned:
+        return "OpenRouter"
+    return cleaned.rsplit("/", 1)[-1] or cleaned
+
+
 async def _cleanup_r2_object(storage: R2AudioStorage, key: str) -> bool:
     # shield deletion so a client disconnect can't leave orphan files in R2
     try:
@@ -424,12 +431,13 @@ async def _execute_pipeline_from_saved_file(
     try:
         if want_summary or want_translation:
             t_or_start = time.perf_counter()
+            model_label = _short_model_label(getattr(summarizer, "model", settings.openrouter_model))
             if want_summary and want_translation:
-                or_stage = "Generating DeepSeek summary & translation..."
+                or_stage = f"Generating summary & translation ({model_label})..."
             elif want_translation:
-                or_stage = "Translating full transcript (DeepSeek)..."
+                or_stage = f"Translating full transcript ({model_label})..."
             else:
-                or_stage = "Generating DeepSeek V4.1 summary..."
+                or_stage = f"Generating summary ({model_label})..."
             _stage(or_stage, audio_stats=processed.stats)
             tasks = []
             task_keys = []
@@ -647,6 +655,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             return {
                 "authenticated": authenticated,
                 "username": settings.test_username if authenticated else None,
+                "openrouter_model": settings.openrouter_model if authenticated else None,
             }
 
         @fastapi_app.post("/api/auth/login")
@@ -687,7 +696,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 settings.session_ttl_seconds,
             )
             set_session_cookie(response, request, token, settings)
-            return {"authenticated": True, "username": settings.test_username}
+            return {
+                "authenticated": True,
+                "username": settings.test_username,
+                "openrouter_model": settings.openrouter_model,
+            }
 
         @fastapi_app.post("/api/auth/logout")
         async def auth_logout(request: Request, response: Response) -> dict[str, bool]:

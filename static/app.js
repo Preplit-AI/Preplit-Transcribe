@@ -2,8 +2,10 @@
   "use strict";
 
   const CSRF_HEADER = { "X-Requested-With": "PreplitTestUI" };
+  const DEFAULT_BRAND_SUBTITLE = "Fast VAD · Modal Qwen3-ASR-1.7B · OpenRouter";
 
   const els = {
+    brandSubtitle: document.getElementById("brand-subtitle"),
     globalAlert: document.getElementById("global-alert"),
     sessionControls: document.getElementById("session-controls"),
     sessionUser: document.getElementById("session-user"),
@@ -277,7 +279,7 @@
     if (s.includes("trimming silence")) return 2;
     if (s.includes("cloudflare r2") && s.includes("uploading")) return 3;
     if (s.includes("modal gpu")) return 4;
-    if (s.includes("r2 audio deleted") || s.includes("deepseek") || s.includes("translating")) return 5;
+    if (s.includes("r2 audio deleted") || s.includes("generating summary") || s.includes("translating") || s.includes("deepseek")) return 5;
     return 1;
   }
 
@@ -446,14 +448,23 @@
     }
   }
 
-  function showAuthView(authenticated, username = "") {
+  function showAuthView(authenticated, username = "", openrouterModel = "") {
     if (authenticated) {
+      if (els.brandSubtitle) {
+        const modelLabel = openrouterModel ? (openrouterModel.split("/").pop() || openrouterModel) : "";
+        els.brandSubtitle.textContent = modelLabel
+          ? `${DEFAULT_BRAND_SUBTITLE} (${modelLabel})`
+          : DEFAULT_BRAND_SUBTITLE;
+      }
       els.loginSection.hidden = true;
       els.dashboardSection.hidden = false;
       els.sessionControls.hidden = false;
       els.sessionUser.textContent = `Signed in as ${username}`;
       refreshHistory();
     } else {
+      if (els.brandSubtitle) {
+        els.brandSubtitle.textContent = DEFAULT_BRAND_SUBTITLE;
+      }
       if (activeRunAbort) {
         activeRunAbort.abort();
         activeRunAbort = null;
@@ -480,7 +491,7 @@
         throw new Error(`Session check failed (${resp.status})`);
       }
       const data = await resp.json();
-      showAuthView(Boolean(data.authenticated), data.username || "");
+      showAuthView(Boolean(data.authenticated), data.username || "", data.openrouter_model || "");
     } catch (err) {
       els.globalAlert.textContent = err.message || "Unable to verify session.";
       els.globalAlert.hidden = false;
@@ -523,7 +534,7 @@
       if (!resp.ok) {
         throw new Error(data.detail || `Login failed (${resp.status})`);
       }
-      showAuthView(true, data.username || els.usernameInput.value.trim());
+      showAuthView(true, data.username || els.usernameInput.value.trim(), data.openrouter_model || "");
       announce("Signed in successfully.");
     } catch (err) {
       els.loginError.textContent = err.message || "Authentication failed.";

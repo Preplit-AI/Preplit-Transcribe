@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_VAD_MODEL_PATH = BASE_DIR / "models" / "silero_vad.onnx"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 
 
 class Settings(BaseSettings):
@@ -67,9 +68,9 @@ class Settings(BaseSettings):
     modal_max_retries: int = Field(default=0, ge=0, le=10)
     modal_timeout_seconds: int = Field(default=600, ge=10)
 
-    # OpenRouter (DeepSeek summary/translation)
+    # OpenRouter (summary/translation)
     openrouter_api_key: str = ""
-    openrouter_model: str = "deepseek/deepseek-v4.1-flash-1017"
+    openrouter_model: str = DEFAULT_OPENROUTER_MODEL
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_timeout_seconds: int = Field(default=180, ge=5)
     openrouter_max_retries: int = Field(default=0, ge=0, le=10)
@@ -94,6 +95,11 @@ class Settings(BaseSettings):
         if not path.is_absolute():
             return (BASE_DIR / path).resolve()
         return path
+
+    @field_validator("openrouter_model", mode="after")
+    @classmethod
+    def _default_openrouter_model(cls, value: str) -> str:
+        return value.strip() or DEFAULT_OPENROUTER_MODEL
 
     @field_validator("openrouter_base_url", mode="after")
     @classmethod

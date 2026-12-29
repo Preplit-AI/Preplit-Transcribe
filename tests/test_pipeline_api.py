@@ -1160,7 +1160,94 @@ def test_pre_decode_warmup_timing_guards_and_parallel_r2_cleanup(
 def test_estimate_modal_cost_usd_includes_gpu_cpu_and_memory() -> None:
     from app.transcriber import _estimate_modal_cost_usd
 
-    # Default container footprint (2.0 physical cores + 10.0 GiB RAM) on A10 for 10.0s
-    assert _estimate_modal_cost_usd("NVIDIA A10", 10.0) == 0.00354
+    # Default container footprint (2.0 physical cores + 10.0 GiB RAM) on A10 for 10.0s + 13.0s lifecycle overhead
+    assert _estimate_modal_cost_usd("NVIDIA A10", 10.0) == 0.00744
     # Live worker-reported CPU & memory (3.0 physical cores + 12.0 GiB RAM)
-    assert _estimate_modal_cost_usd("NVIDIA A10", 10.0, cpu_cores=3.0, memory_gib=12.0) == 0.00372
+    assert _estimate_modal_cost_usd("NVIDIA A10", 10.0, cpu_cores=3.0, memory_gib=12.0) == 0.00784
+    assert _estimate_modal_cost_usd("NVIDIA L4", 10.0, cpu_cores=2.0, memory_gib=8.0) == 0.00575
+    assert _estimate_modal_cost_usd("NVIDIA A100, 80 GB", 10.0, cpu_cores=2.0, memory_gib=8.0) == 0.01819
+    assert _estimate_modal_cost_usd("NVIDIA B300", 10.0, cpu_cores=2.0, memory_gib=8.0) == 0.05844
+    assert _estimate_modal_cost_usd("NVIDIA A10", 0.0) == 0.0
+
+
+def test_openrouter_model_fallback_and_dynamic_stage_label(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.config import DEFAULT_OPENROUTER_MODEL
+    from app.main import _short_model_label
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    assert Settings(openrouter_model="   ").openrouter_model == DEFAULT_OPENROUTER_MODEL
+    assert _short_model_label("google/gemini-2.5-flash") == "gemini-2.5-flash"
+    assert _short_model_label("") == "OpenRouter"
+
+    observed_stages: list[str] = []
+
+    class OkProvider(TranscriberProvider):
+        name = "mock:ok"
+
+        async def transcribe(
+            self,
+            audio_url: str,
+            *,
+            audio_path: Path | None = None,
+            course_keywords: str | None = None,
+            language_mode: str = "auto",
+        ) -> RawTranscriptionResult:
+            return RawTranscriptionResult(
+                language="ko",
+                segments=[{"start": 0.0, "end": 1.2, "text": "테스트 강의 내용입니다."}],
+                provider=self.name,
+            )
+
+    class CustomModelSummarizer:
+        model = "acme/custom-flash"
+
+        async def summarize(
+            self,
+            transcript_text: str,
+            summary_language: str,
+            detected_language: str | None = None,
+            course_keywords: str | None = None,
+        ) -> LectureSummary:
+            await asyncio.sleep(0.05)
+            return LectureSummary(
+                title="Test",
+                tldr="Summary",
+                key_points=["Point 1"],
+                terminology=[],
+                study_questions=[],
+                action_items=[],
+            )
+
+    settings = make_settings(openrouter_model="acme/custom-flash")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app.state.vad = EnergyVADStub()
+        app.state.storage = FakeR2Storage()
+        app.state.orchestrator = TranscriptionOrchestrator(providers=[OkProvider()])
+        app.state.summarizer = CustomModelSummarizer()
+
+        submit = client.post(
+            "/api/transcribe/jobs",
+            headers={"X-API-Key": "test-internal-key"},
+            data={"summary_language": "English", "skip_summary": "false"},
+            files={"file": ("lecture.wav", make_speech_wav_bytes(), "audio/wav")},
+        )
+        assert submit.status_code == 202
+        job_id = submit.json()["job_id"]
+
+        for _ in range(100):
+            poll = client.get(
+                f"/api/transcribe/jobs/{job_id}",
+                headers={"X-API-Key": "test-internal-key"},
+            )
+            assert poll.status_code == 200
+            payload = poll.json()
+            observed_stages.append(payload.get("stage", ""))
+            if payload["status"] in {"completed", "failed"}:
+                assert payload["status"] == "completed"
+                break
+            time.sleep(0.01)
+
+    assert any("custom-flash" in s for s in observed_stages)
+    assert not any("deepseek" in s.lower() for s in observed_stages)
